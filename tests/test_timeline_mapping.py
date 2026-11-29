@@ -12,6 +12,33 @@ from scenespy.qt_app import (ScenespyApp, TimelineView, clip_preview_candidates,
 
 
 class TimelineMappingTests(unittest.TestCase):
+    def test_segment_hover_reuses_and_restores_existing_status_footer(self):
+        events = []
+
+        class StatusBar:
+            message = "Ready"
+
+            def currentMessage(self):
+                return self.message
+
+            def showMessage(self, text):
+                self.message = text
+                events.append(text)
+
+            def clearMessage(self):
+                self.message = ""
+                events.append("")
+
+        status = StatusBar()
+        host = SimpleNamespace(statusBar=lambda: status)
+
+        ScenespyApp._show_segment_hover_status(
+            host, "Audio region 2 · 00:01.000 – 00:03.000")
+        ScenespyApp._show_segment_hover_status(host, "")
+
+        self.assertEqual(events, [
+            "Audio region 2 · 00:01.000 – 00:03.000", "Ready"])
+
     def test_face_previous_and_next_stop_at_candidate_boundaries(self):
         event = FaceEvent(
             1, 30, 10, crop_file="face.png", box=[1, 1, 5, 5],
@@ -263,7 +290,7 @@ class TimelineMappingTests(unittest.TestCase):
 
         self.assertTrue(calls[0][1]["load_thumbnails"])
         self.assertEqual(task.live_segments[media.media_id],
-                         (cuts, [], True))
+                         (cuts, [], [], True))
 
     def test_progressive_live_segments_defer_thumbnails(self):
         media = MediaItem(
@@ -291,7 +318,7 @@ class TimelineMappingTests(unittest.TestCase):
             current_media=media,
             processing_media=media,
             task=SimpleNamespace(live_segments={
-                media.media_id: (live_cuts, [2], True)}))
+                media.media_id: (live_cuts, [], [2], True)}))
 
         ranges = ScenespyApp._timeline_ranges(host, media)
 
@@ -398,6 +425,119 @@ class TimelineMappingTests(unittest.TestCase):
         self.assertAlmostEqual(
             ScenespyApp._timeline_to_source_seconds(host, expected_duration),
             timeline_end, places=9)
+
+    def test_audio_visibility_filters_ripple_timeline_not_export_state(self):
+        media = MediaItem(
+            "video.mp4", duration=10, fps=10, total_frames=100,
+            mode="audio", cuts=[CutEvent(20), CutEvent(40), CutEvent(60)],
+            excluded_segments=[2, 4], show_disabled_audio=False)
+        host = SimpleNamespace(current_media=media, task=None)
+        host._timeline_ranges = lambda value=None: ScenespyApp._timeline_ranges(
+            host, value)
+
+        self.assertEqual(
+            ScenespyApp._timeline_ranges(host), [(0, 20), (40, 60)])
+        self.assertAlmostEqual(ScenespyApp._timeline_duration(host), 4.0)
+        self.assertTrue(ScenespyApp._media_has_processable_frames(media))
+
+        media.show_enabled_audio = False
+        media.show_disabled_audio = True
+        self.assertEqual(
+            ScenespyApp._timeline_ranges(host), [(20, 40), (60, 100)])
+        self.assertAlmostEqual(ScenespyApp._timeline_duration(host), 6.0)
+        self.assertTrue(ScenespyApp._media_has_processable_frames(media))
+
+    def test_audio_fit_to_view_uses_only_visible_sequence_categories(self):
+        media = MediaItem(
+            "video.mp4", duration=10, fps=10, total_frames=100,
+            mode="audio", cuts=[CutEvent(20), CutEvent(40), CutEvent(60)],
+            excluded_segments=[2, 4], show_disabled_audio=False)
+        rebuilt = []
+        host = SimpleNamespace(
+            media=media,
+            viewport=lambda: SimpleNamespace(width=lambda: 1000),
+            rebuild=lambda: rebuilt.append(True),
+            pixels_per_second=0.0)
+
+        TimelineView.fit_to_view(host)
+
+        self.assertEqual(host.pixels_per_second, 245.0)
+        self.assertEqual(rebuilt, [True])
+
+    def test_space_play_pause_updates_playhead_without_backend_signal(self):
+        media = MediaItem(
+            "video.mp4", duration=10.0, fps=30.0, total_frames=300)
+        positions = []
+        host = SimpleNamespace(
+            current_media=media,
+            player=SimpleNamespace(position=lambda: 1234),
+            _sync_live_transport_position=lambda seconds:
+                positions.append(seconds),
+            _current_media_is_processing=lambda: False,
+            _processing_preview_selected=lambda: False)
+
+        ScenespyApp._sync_space_playhead(host)
+
+        self.assertEqual(positions, [1.234])
+
+    def test_space_play_pause_follows_displayed_frame_timestamp(self):
+        media = MediaItem(
+            "video.mp4", duration=10.0, fps=30.0, total_frames=300)
+        positions = []
+        host = SimpleNamespace(
+            current_media=media,
+            _space_playhead_timer=SimpleNamespace(isActive=lambda: True),
+            _rapid_playback_toggle_until=0.0,
+            _last_video_frame_seconds=None,
+            _sync_live_transport_position=lambda seconds:
+                positions.append(seconds))
+        frame = SimpleNamespace(startTime=lambda: 2_500_000)
+
+        ScenespyApp._sync_space_playhead_frame(host, frame)
+
+        self.assertEqual(positions, [2.5])
+
+    def test_repeated_playback_action_uses_last_displayed_frame(self):
+        media = MediaItem(
+            "video.mp4", duration=10.0, fps=30.0, total_frames=300)
+        positions = []
+        host = SimpleNamespace(
+            current_media=media,
+            _last_video_frame_seconds=3.75,
+            player=SimpleNamespace(position=lambda: 1000),
+            _sync_live_transport_position=lambda seconds:
+                positions.append(seconds))
+
+        ScenespyApp._sync_displayed_frame_playhead(host)
+
+        self.assertEqual(positions, [3.75])
+
+    def test_rapid_space_transport_does_not_step_backwards(self):
+        media = MediaItem(
+            "video.mp4", duration=10.0, fps=30.0, total_frames=300)
+        positions = []
+        slider_values = []
+        host = SimpleNamespace(
+            current_media=media,
+            _space_playhead_timer=SimpleNamespace(isActive=lambda: True),
+            _rapid_playback_toggle_until=0.0,
+            _live_transport_media_id=media.media_id,
+            _live_transport_seconds=2.0,
+            timeline=SimpleNamespace(
+                set_position=lambda seconds: positions.append(seconds)),
+            seek=SimpleNamespace(
+                isSliderDown=lambda: False,
+                setValue=lambda value: slider_values.append(value)),
+            clock=SimpleNamespace(
+                hasFocus=lambda: False, setText=lambda _text: None),
+            _source_to_timeline_seconds=lambda seconds: seconds,
+            _timeline_duration=lambda: media.duration,
+            _player_timecode=lambda seconds, _duration: str(seconds))
+
+        ScenespyApp._sync_live_transport_position(host, 1.967)
+
+        self.assertEqual(positions, [2.0])
+        self.assertEqual(slider_values, [2000])
 
     def test_visible_transport_time_round_trips_away_from_ripple_join(self):
         media = MediaItem(
@@ -558,6 +698,42 @@ class TimelineMappingTests(unittest.TestCase):
         self.assertEqual(rebuilt_at, [media.seconds_for_frame(150)])
         self.assertEqual(positioned_at, [media.seconds_for_frame(150)])
 
+    def test_scissors_stays_visually_enabled_when_crossing_existing_cut(self):
+        class Button:
+            def __init__(self):
+                self.enabled = True
+                self.transitions = []
+                self.tooltip = ""
+
+            def isEnabled(self):
+                return self.enabled
+
+            def setEnabled(self, enabled):
+                self.enabled = bool(enabled)
+                self.transitions.append(self.enabled)
+
+            def setToolTip(self, tooltip):
+                self.tooltip = tooltip
+
+        media = MediaItem(
+            "video.mp4", duration=10.0, fps=30.0, total_frames=300,
+            cuts=[CutEvent(150)])
+        button = Button()
+        host = SimpleNamespace(
+            current_media=media,
+            preanalysis_cut_button=button,
+            _playhead_cut_frame=lambda: 150,
+            _current_media_is_processing=lambda: False,
+        )
+        host._can_add_cut_frame = lambda frame: ScenespyApp._can_add_cut_frame(
+            host, frame)
+
+        ScenespyApp._refresh_cut_action_state(host)
+
+        self.assertTrue(button.enabled)
+        self.assertEqual(button.transitions, [])
+        self.assertIn("already exists", button.tooltip)
+
     def test_segment_frame_buttons_use_exact_first_and_last_frames(self):
         media = MediaItem(
             "video.mp4", duration=10.2, fps=29.97, total_frames=300)
@@ -573,6 +749,35 @@ class TimelineMappingTests(unittest.TestCase):
         ScenespyApp.step_face_frame(host, 1)
 
         self.assertEqual(shown, [100, 199])
+
+    def test_audio_segment_boundaries_sync_player_timeline_and_graph(self):
+        media = MediaItem(
+            "video.mp4", duration=10.0, fps=30.0, total_frames=300,
+            mode="audio")
+        positions = []
+        paused = []
+        graph_positions = []
+        host = SimpleNamespace(
+            current_media=media,
+            selected_segment=(1, media.seconds_for_frame(100),
+                              media.seconds_for_frame(200)),
+            player=SimpleNamespace(
+                pause=lambda: paused.append(True),
+                setPosition=lambda value: positions.append(value)),
+            timeline=SimpleNamespace(set_position=graph_positions.append),
+            _sync_audio_selection_visualizer=graph_positions.append,
+        )
+
+        ScenespyApp.step_face_frame(host, -1)
+        ScenespyApp.step_face_frame(host, 1)
+
+        expected = [media.seconds_for_frame(100),
+                    media.seconds_for_frame(199)]
+        self.assertEqual(paused, [True, True])
+        self.assertEqual(graph_positions, [expected[0], expected[0],
+                                           expected[1], expected[1]])
+        self.assertEqual(positions, [round(value * 1000) for value in expected])
+        self.assertEqual(host._audio_selection_focus_seconds, expected[1])
 
     def test_segment_include_exclude_button_round_trips_without_losing_selection(self):
         media = MediaItem(

@@ -16,8 +16,8 @@ class ApiValidationTests(unittest.TestCase):
             "import sys; "
             "sys.modules['tkinter'] = None; "
             "sys.modules['customtkinter'] = None; "
-            "from scenespy import detect_scenes, split_video, extract_faces; "
-            "print(detect_scenes.__module__, split_video.__module__, extract_faces.__module__)"
+            "from scenespy import detect_scenes, detect_audio, split_video, extract_faces; "
+            "print(detect_scenes.__module__, detect_audio.__module__, split_video.__module__, extract_faces.__module__)"
         )
         result = subprocess.run(
             [sys.executable, "-c", code],
@@ -27,7 +27,9 @@ class ApiValidationTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "scenespy.api scenespy.api scenespy.api")
+        self.assertEqual(
+            result.stdout.strip(),
+            "scenespy.api scenespy.api scenespy.api scenespy.api")
 
     def test_gui_imports_remain_available(self):
         from scenespy import ScenespyApp, main
@@ -39,6 +41,7 @@ class ApiValidationTests(unittest.TestCase):
     def test_modes_and_aliases(self):
         self.assertEqual(api._normalize_mode("scene"), "scene")
         self.assertEqual(api._normalize_mode("Scenes"), "scene")
+        self.assertEqual(api._normalize_mode("detect_audio"), "audio")
         self.assertEqual(api._normalize_mode("every_seconds"), "interval")
         self.assertEqual(api._normalize_mode("extract_faces"), "faces")
 

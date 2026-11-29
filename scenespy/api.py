@@ -1,8 +1,10 @@
 import os
+import time
 from numbers import Integral
 from pathlib import Path
 
 from .face_engine import FaceDetectionEngine
+from .audio_engine import AudioDetectionEngine
 from .scene_engine import SceneEngine
 from .shared import (
     ALLOWED_VIDEO_EXTENSIONS,
@@ -22,7 +24,7 @@ from .shared import (
 )
 
 
-_MODES = {"scene", "interval", "faces"}
+_MODES = {"scene", "audio", "interval", "faces"}
 _ACCELERATORS = {"cpu", "nvidia", "amd", "intel", "apple"}
 _SENSITIVITIES = {name.lower(): name for name in PROFILES}
 
@@ -123,6 +125,8 @@ def _normalize_mode(mode):
     aliases = {
         "scenes": "scene",
         "detect_scenes": "scene",
+        "detect_audio": "audio",
+        "audio_events": "audio",
         "split": "interval",
         "every_seconds": "interval",
         "face": "faces",
@@ -130,7 +134,7 @@ def _normalize_mode(mode):
     }
     value = aliases.get(value, value)
     if value not in _MODES:
-        raise ValueError("mode must be 'scene', 'interval', or 'faces'")
+        raise ValueError("mode must be 'scene', 'audio', 'interval', or 'faces'")
     return value
 
 
@@ -181,6 +185,8 @@ def _validate_input(video, output, mode):
     if not runtime_ok:
         raise RuntimeError(runtime_message)
     required = ["scenedetect", "av"] if mode == "scene" else []
+    if mode == "audio":
+        required = ["av"]
     if mode == "faces":
         required = list(face_detection_required_modules())
         if not os.path.isfile(MODEL_FILE):
@@ -194,13 +200,19 @@ def _validate_input(video, output, mode):
 
 
 def process_video(video, output, mode="scene", sensitivity="Normal",
-                  accelerator="cpu", interval=10, progress=None, verbose=True):
+                  accelerator="cpu", interval=10, audio_track=0,
+                  progress=None, verbose=True):
     if not isinstance(verbose, bool):
         raise TypeError("verbose must be True or False")
     if progress is not None and not callable(progress):
         raise TypeError("progress must be callable or None")
     normalized_mode = _normalize_mode(mode)
     normalized_sensitivity = _normalize_sensitivity(sensitivity, normalized_mode)
+    if isinstance(audio_track, bool) or not isinstance(audio_track, Integral):
+        raise TypeError("audio_track must be a zero-based integer")
+    audio_track = int(audio_track)
+    if audio_track < 0:
+        raise ValueError("audio_track must be zero or greater")
     if normalized_mode == "interval":
         if isinstance(interval, bool) or not isinstance(interval, Integral):
             raise TypeError("interval must be an integer number of seconds")
@@ -229,6 +241,30 @@ def process_video(video, output, mode="scene", sensitivity="Normal",
             )
             success = engine.run()
             result_output = engine._output_dir
+        elif normalized_mode == "audio":
+            analyzer = AudioDetectionEngine(
+                prepared_video, logbox=log_adapter,
+                progressbar=progress_adapter, profile=normalized_sensitivity,
+                audio_stream_index=audio_track)
+            success = analyzer.run()
+            if success and analyzer.regions:
+                config = PROFILES[normalized_sensitivity].copy()
+                config.update(ENCODER=encoder, INFERENCE="cpu", DEBUG=DEBUG,
+                              OUTPUT_MODE="audio",
+                              AUDIO_ANALYSIS=analyzer.stats,
+                              AUDIO_STREAM_INDEX=audio_track)
+                engine = SceneEngine(
+                    prepared_video, output_path, config,
+                    logbox=log_adapter, progressbar=progress_adapter,
+                    previewer=None, preview_enabled=False)
+                engine.scene_mode = False
+                engine.detected = len(analyzer.regions)
+                engine._start_time = time.time()
+                engine._cut_scenes(analyzer.regions)
+                engine._end_time = time.time()
+            else:
+                engine = analyzer
+            result_output = getattr(engine, "_cut_output_dir", None)
         else:
             config = PROFILES[normalized_sensitivity].copy()
             config["ENCODER"] = encoder
@@ -299,6 +335,20 @@ def split_video(video, output, interval=10, accelerator="cpu",
     )
 
 
+def detect_audio(video, output, sensitivity="Normal", accelerator="cpu",
+                 audio_track=0, progress=None, verbose=True):
+    return process_video(
+        video,
+        output,
+        mode="audio",
+        sensitivity=sensitivity,
+        accelerator=accelerator,
+        audio_track=audio_track,
+        progress=progress,
+        verbose=verbose,
+    )
+
+
 def extract_faces(video, output, sensitivity="Normal", accelerator="cpu",
                   progress=None, verbose=True):
     return process_video(
@@ -313,7 +363,7 @@ def extract_faces(video, output, sensitivity="Normal", accelerator="cpu",
 
 
 def process_videos(videos, output, mode="scene", sensitivity="Normal",
-                   accelerator="cpu", interval=10, progress=None,
+                   accelerator="cpu", interval=10, audio_track=0, progress=None,
                    continue_on_error=True, verbose=True):
     if not isinstance(continue_on_error, bool):
         raise TypeError("continue_on_error must be True or False")
@@ -323,6 +373,11 @@ def process_videos(videos, output, mode="scene", sensitivity="Normal",
         raise TypeError("progress must be callable or None")
     normalized_mode = _normalize_mode(mode)
     normalized_sensitivity = _normalize_sensitivity(sensitivity, normalized_mode)
+    if isinstance(audio_track, bool) or not isinstance(audio_track, Integral):
+        raise TypeError("audio_track must be a zero-based integer")
+    audio_track = int(audio_track)
+    if audio_track < 0:
+        raise ValueError("audio_track must be zero or greater")
     if not isinstance(accelerator, str):
         raise TypeError("accelerator must be text")
     if accelerator.strip().lower() not in _ACCELERATORS:
@@ -356,6 +411,7 @@ def process_videos(videos, output, mode="scene", sensitivity="Normal",
                 sensitivity=normalized_sensitivity,
                 accelerator=accelerator,
                 interval=interval,
+                audio_track=audio_track,
                 progress=progress,
                 verbose=verbose,
             ))

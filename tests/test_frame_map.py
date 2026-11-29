@@ -9,6 +9,32 @@ from scenespy.frame_map import (FrameMap, create_analysis_proxy,
 
 
 class FrameMapTests(unittest.TestCase):
+    def test_audio_analysis_proxy_trims_every_included_range(self):
+        def successful_ffmpeg(command, **_kwargs):
+            Path(command[-1]).write_bytes(b"proxy")
+            return SimpleNamespace(returncode=0, stderr=b"")
+
+        with TemporaryDirectory() as folder, \
+                patch("scenespy.frame_map.ffmpeg_path", return_value="ffmpeg"), \
+                patch("scenespy.frame_map.run_hidden_cancelable",
+                      side_effect=successful_ffmpeg) as run:
+            source = Path(folder, "source.mp4")
+            source.write_bytes(b"source")
+            target = Path(folder, "proxy.mkv")
+            mapping = FrameMap([(0, 50), (75, 100)], 100)
+
+            create_analysis_proxy(
+                source, target, mapping, 25.0, audio_stream_index=1)
+
+            command = run.call_args.args[0]
+            graph = command[command.index("-filter_complex") + 1]
+            self.assertIn("[0:a:1]asplit=2", graph)
+            self.assertIn("atrim=start=0.000000000000:end=2.000000000000", graph)
+            self.assertIn("atrim=start=3.000000000000:end=4.000000000000", graph)
+            self.assertIn("concat=n=2:v=1:a=1", graph)
+            self.assertIn("[outa]", command)
+            self.assertIn("flac", command)
+
     def test_analysis_proxy_cache_is_exact_and_reusable(self):
         def successful_ffmpeg(command, **_kwargs):
             Path(command[-1]).write_bytes(b"proxy")
@@ -60,7 +86,8 @@ class FrameMapTests(unittest.TestCase):
             command)
         self.assertEqual(command[command.index("-frames:v") + 1], "300")
         self.assertEqual(command[command.index("-g") + 1], "12")
-        self.assertIn("0:a:0?", command)
+        self.assertIn("0:a?", command)
+        self.assertNotIn("0:a:0?", command)
         self.assertIn("playback_proxy_seconds", timings)
         self.assertGreaterEqual(timings["playback_proxy_seconds"], 0.0)
 

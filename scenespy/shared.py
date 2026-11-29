@@ -376,18 +376,20 @@ ANALYSIS_MOSAIC_GAP = 4
 
 MODE_ACCEL_COMPAT = {
     "scene": {"encoder": {"cpu", "nvidia", "amd", "intel", "apple"}, "inference": {"cpu"}},
+    "audio": {"encoder": {"cpu", "nvidia", "amd", "intel", "apple"}, "inference": {"cpu"}},
     "interval": {"encoder": {"cpu", "nvidia", "amd", "intel", "apple"}, "inference": {"cpu"}},
     "faces": {"encoder": {"cpu"}, "inference": {"cpu", "nvidia", "apple"}},
 }
 
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
 
-MODE_ABBREV = {"faces": "FD", "scene": "SD", "interval": "ES"}
+MODE_ABBREV = {"faces": "FD", "scene": "SD", "audio": "AD", "interval": "ES"}
 
 
 def status_labels(mode):
     return {
         "scene": ("Scenes detected", "Scenes cut"),
+        "audio": ("Audio regions", "Regions cut"),
         "interval": ("Segments total", "Segments cut"),
         "faces": ("Faces detected", "Faces saved"),
     }.get(mode, ("Items detected", "Items done"))

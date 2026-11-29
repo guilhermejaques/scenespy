@@ -1,9 +1,10 @@
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 __all__ = [
     "main",
     "ScenespyApp",
     "detect_scenes",
+    "detect_audio",
     "split_video",
     "extract_faces",
     "process_video",
@@ -23,6 +24,7 @@ def __getattr__(name):
         return ScenespyApp
     if name in {
         "detect_scenes",
+        "detect_audio",
         "split_video",
         "extract_faces",
         "process_video",

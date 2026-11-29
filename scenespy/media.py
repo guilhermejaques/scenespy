@@ -67,8 +67,8 @@ def _is_genuinely_vfr(times: list[float]) -> bool:
 
 def probe_media(path: str) -> MediaItem:
     command = [
-        resolve_executable("ffprobe"), "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,duration,start_time:stream_tags=DURATION,NUMBER_OF_FRAMES:format=duration",
+        resolve_executable("ffprobe"), "-v", "error",
+        "-show_entries", "stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,nb_frames,duration,start_time,channels,channel_layout,sample_rate:stream_tags=DURATION,NUMBER_OF_FRAMES,language,title:format=duration",
         "-of", "json", path,
     ]
     kwargs = {"capture_output": True, "text": True, "check": True,
@@ -77,7 +77,24 @@ def probe_media(path: str) -> MediaItem:
         kwargs["creationflags"] = CREATE_NO_WINDOW
     result = subprocess.run(command, **kwargs)
     data = json.loads(result.stdout or "{}")
-    stream = (data.get("streams") or [{}])[0]
+    streams = data.get("streams") or []
+    stream = next(
+        (item for item in streams if item.get("codec_type") == "video"),
+        streams[0] if streams else {})
+    audio_tracks = []
+    for ordinal, audio in enumerate(
+            item for item in streams if item.get("codec_type") == "audio"):
+        tags = audio.get("tags") or {}
+        audio_tracks.append({
+            "ordinal": ordinal,
+            "stream_index": int(audio.get("index") or 0),
+            "codec": str(audio.get("codec_name") or "audio").upper(),
+            "channels": int(audio.get("channels") or 0),
+            "layout": str(audio.get("channel_layout") or ""),
+            "sample_rate": int(audio.get("sample_rate") or 0),
+            "language": str(tags.get("language") or "").strip(),
+            "title": str(tags.get("title") or "").strip(),
+        })
     stream_duration = _duration_seconds(
         stream.get("duration") or (stream.get("tags") or {}).get("DURATION"))
     try:
@@ -112,4 +129,5 @@ def probe_media(path: str) -> MediaItem:
         height=int(stream.get("height") or 0),
         variable_frame_rate=variable,
         frame_times=times,
+        audio_tracks=audio_tracks,
     )

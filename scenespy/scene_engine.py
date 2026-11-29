@@ -361,7 +361,7 @@ class SceneEngine:
             total_frames = None
         timeline_duration = (
             total_frames / fps if total_frames is not None and fps > 0 else duration)
-        return {
+        summary = {
             "video": {
                 "file": os.path.basename(self.video),
                 "path": self.video,
@@ -378,7 +378,9 @@ class SceneEngine:
                     os.path.getsize(self.video) if os.path.isfile(self.video) else None),
             },
             "process": {
-                "mode": "scene" if getattr(self, "scene_mode", True) else "interval",
+                "mode": self.cfg.get(
+                    "OUTPUT_MODE",
+                    "scene" if getattr(self, "scene_mode", True) else "interval"),
                 "profile": self.cfg.get("label", "NA"),
                 "encoder": self.cfg.get("ENCODER", "cpu"),
                 "started_at": self._format_process_timestamp(self._start_time),
@@ -395,6 +397,12 @@ class SceneEngine:
                 "folder": outdir,
             },
         }
+        if self.cfg.get("AUDIO_ANALYSIS"):
+            summary["process"]["audio_analysis"] = dict(
+                self.cfg["AUDIO_ANALYSIS"])
+            summary["process"]["audio_stream_index"] = max(
+                0, int(self.cfg.get("AUDIO_STREAM_INDEX", 0) or 0))
+        return summary
 
     def _reset_detection_timing(self):
         self._detection_timing_last = time.time()
@@ -1274,6 +1282,7 @@ class SceneEngine:
             start_time = self._time_for_frame(start_frame, fps)
             end_time = self._time_for_frame(end_frame, fps)
             records.append({
+                "clip_number": number,
                 "scene_number": number,
                 "file": f"scene_{number}.mp4",
                 "start_frame": start_frame,
@@ -1311,9 +1320,25 @@ class SceneEngine:
             "results": results,
             **process_metadata,
         }
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2)
+        self._write_json_report(path, report)
         return path
+
+    @staticmethod
+    def _write_json_report(path, payload):
+        """Atomically publish UTF-8 metadata on every supported OS."""
+        temporary = (
+            f"{path}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with open(temporary, "w", encoding="utf-8",
+                      newline="\n") as handle:
+                json.dump(payload, handle, indent=2, ensure_ascii=False,
+                          allow_nan=False)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            remove_temp_file(temporary)
 
     def _validate_cut_output(self, output, expected_duration):
         if not os.path.exists(output):
@@ -1352,13 +1377,20 @@ class SceneEngine:
         return f"{noun} cut: {int(completed)} / {int(total)}"
 
     def _cut_scenes(self, scenes, scene_numbers=None):
+        if not scenes:
+            raise ValueError("At least one clip is required for export")
         outdir = build_output_dir(
             self.output,
-            mode="scene" if self.scene_mode else "interval",
+            mode=self.cfg.get(
+                "OUTPUT_MODE", "scene" if self.scene_mode else "interval"),
             profile=self.cfg.get("label", "NA"),
             accel=self.cfg.get("ENCODER", "cpu")
         )
         self._cut_output_dir = outdir
+        if (self.cfg.get("OUTPUT_MODE") == "audio" and
+                not self._has_audio_stream()):
+            raise RuntimeError(
+                "The audio track used for detection is no longer available")
         self._cut_failures = []
         self.failed = 0
         fps = self._get_video_fps()
@@ -1608,7 +1640,8 @@ class SceneEngine:
                      if bitrate and encoder == "cpu" else [])
         command = [
             "ffmpeg", "-y", "-v", "error", "-i", self.video,
-            "-map", "0:v:0", "-map", "0:a:0?", *codec, *rate_opts,
+            "-map", "0:v:0", "-map",
+            f"0:a:{self._audio_stream_index()}?", *codec, *rate_opts,
             "-force_key_frames", f"expr:gte(t,n_forced*{interval:.12g})",
             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
             "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1",
@@ -1764,6 +1797,9 @@ class SceneEngine:
                     "audit_passed": audit_passed,
                     "issues": issues,
                 },
+                # "scenes" remains for project/report compatibility.  New
+                # consumers should use the mode-neutral "clips" collection.
+                "clips": records,
                 "scenes": records,
                 "audit": {
                     "frame_range_convention": (
@@ -1783,9 +1819,16 @@ class SceneEngine:
                 "results": results,
                 **process_metadata,
             }
-            with open(os.path.join(outdir, "scenes.json"), "w", encoding="utf-8") as f:
-                json.dump(metadata, f, indent=2)
+            report_names = ["scenes.json"]
+            if process_metadata["process"]["mode"] == "audio":
+                report_names.insert(0, "audio.json")
+            for report_name in report_names:
+                self._write_json_report(
+                    os.path.join(outdir, report_name), metadata)
         except Exception as e:
+            if self.cfg.get("OUTPUT_MODE") == "audio":
+                raise RuntimeError(
+                    f"Could not write audio export report: {e}") from e
             if DEBUG:
                 print(f"[DEBUG] Failed to write scene metadata: {e}")
 
@@ -2041,7 +2084,8 @@ class SceneEngine:
         duration = end - start
         cmd = ["ffmpeg", "-y", "-ss", f"{start:.6f}",
                "-i", self.video, "-t", f"{duration:.6f}",
-               "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+               "-map", "0:v:0", "-map",
+               f"0:a:{self._audio_stream_index()}?", "-sn", "-dn",
                "-map_metadata", "-1", "-map_chapters", "-1",
                "-c", "copy", "-avoid_negative_ts", "make_zero",
                "-muxpreload", "0", "-muxdelay", "0", output]
@@ -2051,10 +2095,14 @@ class SceneEngine:
                 raise RuntimeError("Stopped")
             raise RuntimeError(result.stderr.decode(errors="ignore")[:300] or "FFmpeg copy failed")
 
+    def _audio_stream_index(self):
+        return max(0, int(self.cfg.get("AUDIO_STREAM_INDEX", 0) or 0))
+
     def _has_audio_stream(self):
         if self._has_audio_cache is not None:
             return self._has_audio_cache
-        cmd = ["ffprobe", "-v", "error", "-select_streams", "a:0",
+        cmd = ["ffprobe", "-v", "error", "-select_streams",
+               f"a:{self._audio_stream_index()}",
                "-show_entries", "stream=index",
                "-of", "default=noprint_wrappers=1:nokey=1", self.video]
         try:
@@ -2087,9 +2135,10 @@ class SceneEngine:
         else:
             vf = f"trim=start_frame={local_start_frame}:end_frame={local_end_frame},setpts=PTS-STARTPTS"
         if self._has_audio_stream():
+            audio_index = self._audio_stream_index()
             filter_complex = (
                 f"[0:v]{vf}[v];"
-                f"[0:a]atrim=start={local_audio_start:.6f}:end={local_audio_end:.6f},"
+                f"[0:a:{audio_index}]atrim=start={local_audio_start:.6f}:end={local_audio_end:.6f},"
                 f"asetpts=PTS-STARTPTS[a]"
             )
             maps = ["-filter_complex", filter_complex, "-map", "[v]", "-map", "[a]"]

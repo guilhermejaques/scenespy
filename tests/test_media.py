@@ -27,6 +27,32 @@ class MediaProbeTests(unittest.TestCase):
         self.assertEqual(media.duration, 6.0)
         self.assertEqual(media.total_frames, 144)
 
+    def test_probe_exposes_multiple_audio_tracks_for_selection(self):
+        payload = {
+            "streams": [
+                {"index": 0, "codec_type": "video", "width": 1280,
+                 "height": 720, "avg_frame_rate": "30/1",
+                 "r_frame_rate": "30/1", "duration": "2"},
+                {"index": 1, "codec_type": "audio", "codec_name": "aac",
+                 "channels": 2, "channel_layout": "stereo",
+                 "sample_rate": "48000", "tags": {"language": "eng"}},
+                {"index": 2, "codec_type": "audio", "codec_name": "ac3",
+                 "channels": 6, "channel_layout": "5.1",
+                 "sample_rate": "48000", "tags": {"title": "Commentary"}},
+            ],
+            "format": {"duration": "2"},
+        }
+        completed = SimpleNamespace(stdout=json.dumps(payload))
+
+        with patch("scenespy.media.subprocess.run", return_value=completed):
+            media = probe_media("multi.mkv")
+
+        self.assertEqual(len(media.audio_tracks), 2)
+        self.assertEqual(media.audio_tracks[0]["ordinal"], 0)
+        self.assertEqual(media.audio_tracks[0]["language"], "eng")
+        self.assertEqual(media.audio_tracks[1]["title"], "Commentary")
+        self.assertEqual(media.audio_tracks[1]["channels"], 6)
+
 
 if __name__ == "__main__":
     unittest.main()

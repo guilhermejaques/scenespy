@@ -3,6 +3,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scenespy.scene_engine import SceneEngine
@@ -247,9 +248,48 @@ class ScenePreviewTests(unittest.TestCase):
         self.assertEqual(payload["results"]["total_cuts"], 1)
         self.assertEqual(next(iter(payload)), "summary")
         self.assertTrue(payload["summary"]["audit_passed"])
+        self.assertEqual(payload["clips"], engine._cut_scene_records)
         self.assertEqual(payload["scenes"], engine._cut_scene_records)
         self.assertEqual(payload["scenes"][0]["file"], "scene_1.mp4")
         self.assertTrue(payload["scenes"][0]["exported"])
+
+    def test_audio_export_maps_the_analyzed_audio_track(self):
+        commands = []
+        engine = SceneEngine(
+            "video.mp4", "output", {"AUDIO_STREAM_INDEX": 2})
+        engine._run_ffmpeg_tracked = lambda command, timeout: (
+            commands.append(command) or
+            SimpleNamespace(returncode=0, stderr=b""))
+
+        engine._run_ffmpeg_copy(0.0, 1.0, "clip.mp4")
+
+        self.assertIn("0:a:2?", commands[0])
+
+    def test_audio_export_writes_mode_specific_and_compatible_reports(self):
+        engine = SceneEngine(
+            "video.mp4", "output", {"OUTPUT_MODE": "audio"})
+        engine.done = 1
+        engine._cut_scene_records = engine._scene_export_records(
+            [(0, 24)], [1], 24.0)
+        engine._cut_scene_records[0].update(
+            actual_duration=1.0, status="exported", exported=True)
+        engine._process_summary = lambda outdir: {
+            "video": {"file": "video.mp4", "duration": 1.0},
+            "process": {"mode": "audio"},
+            "output": {"folder": outdir},
+        }
+
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "scene_1.mp4").write_bytes(b"exported")
+            engine._write_scene_metadata(folder, [(0, 24)], 24.0)
+            audio_payload = json.loads(Path(
+                folder, "audio.json").read_text(encoding="utf-8"))
+            compatible_payload = json.loads(Path(
+                folder, "scenes.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(audio_payload, compatible_payload)
+        self.assertEqual(audio_payload["summary"]["mode"], "audio")
+        self.assertEqual(audio_payload["clips"][0]["clip_number"], 1)
 
     def test_scene_json_reports_hardware_fallbacks(self):
         engine = SceneEngine(

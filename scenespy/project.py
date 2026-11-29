@@ -6,11 +6,11 @@ import json
 import os
 import uuid
 from bisect import bisect_left
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path, PurePosixPath
 
 
-PROJECT_VERSION = 1
+PROJECT_VERSION = 2
 
 
 @dataclass
@@ -61,10 +61,18 @@ class MediaItem:
     exported_bytes: int | None = None
     cuts: list[CutEvent] = field(default_factory=list)
     faces: list[FaceEvent] = field(default_factory=list)
+    audio_levels: list[float] = field(default_factory=list, repr=False)
+    audio_window_seconds: float = 0.05
+    audio_stats: dict = field(default_factory=dict)
+    audio_tracks: list[dict] = field(default_factory=list)
+    audio_stream_index: int = 0
+    audio_threshold_dbfs: float = -30.0
     excluded_segments: list[int] = field(default_factory=list)
     removed_segments: list[int] = field(default_factory=list)
     show_detected_faces: bool = True
     show_saved_faces: bool = True
+    show_enabled_audio: bool = True
+    show_disabled_audio: bool = True
     variable_frame_rate: bool = False
     frame_times: list[float] = field(default_factory=list, repr=False)
     media_id: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -132,8 +140,35 @@ class ScenespyProject:
         Path(target).parent.mkdir(parents=True, exist_ok=True)
         payload = asdict(self)
         payload["project_path"] = target
-        with open(target, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2)
+        project_dir = Path(target).resolve().parent
+        for source, serialized in zip(self.media, payload.get("media", [])):
+            try:
+                relative = Path(source.path).resolve().relative_to(project_dir)
+            except (OSError, ValueError):
+                continue
+            serialized["project_relative_path"] = relative.as_posix()
+        output = str(self.output_folder or "")
+        if output:
+            try:
+                payload["output_folder_relative"] = (
+                    Path(output).resolve().relative_to(project_dir).as_posix())
+            except (OSError, ValueError):
+                pass
+        temporary = Path(target).with_name(
+            f".{Path(target).name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(payload, handle, indent=2, ensure_ascii=False,
+                          allow_nan=False)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, target)
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
         self.project_path = target
         return target
 
@@ -141,19 +176,51 @@ class ScenespyProject:
     def load(cls, path: str | os.PathLike) -> "ScenespyProject":
         with open(path, "r", encoding="utf-8") as handle:
             raw = json.load(handle)
+        project_dir = Path(path).resolve().parent
+        media_fields = {item.name for item in fields(MediaItem)}
+        cut_fields = {item.name for item in fields(CutEvent)}
+        face_fields = {item.name for item in fields(FaceEvent)}
         media = []
         for item in raw.get("media", []):
             item = dict(item)
+            relative = item.pop("project_relative_path", "")
+            stored_path = str(item.get("path") or "")
+            if relative and not Path(stored_path).is_file():
+                candidate = project_dir.joinpath(
+                    *PurePosixPath(str(relative)).parts).resolve()
+                try:
+                    candidate.relative_to(project_dir)
+                except ValueError:
+                    candidate = None
+                if candidate is not None and candidate.is_file():
+                    item["path"] = str(candidate)
             if "analyzed" not in item:
                 item["analyzed"] = bool(item.get("cuts") or item.get("faces"))
             if "exported" not in item:
                 item["exported"] = False
-            item["cuts"] = [CutEvent(**event) for event in item.get("cuts", [])]
-            item["faces"] = [FaceEvent(**event) for event in item.get("faces", [])]
-            media.append(MediaItem(**item))
+            item["cuts"] = [CutEvent(**{
+                key: value for key, value in event.items()
+                if key in cut_fields}) for event in item.get("cuts", [])]
+            item["faces"] = [FaceEvent(**{
+                key: value for key, value in event.items()
+                if key in face_fields}) for event in item.get("faces", [])]
+            media.append(MediaItem(**{
+                key: value for key, value in item.items()
+                if key in media_fields}))
+        output_folder = str(raw.get("output_folder", "") or "")
+        relative_output = raw.get("output_folder_relative")
+        if relative_output and not Path(output_folder).is_dir():
+            candidate = project_dir.joinpath(
+                *PurePosixPath(str(relative_output)).parts).resolve()
+            try:
+                candidate.relative_to(project_dir)
+            except ValueError:
+                candidate = None
+            if candidate is not None and candidate.is_dir():
+                output_folder = str(candidate)
         return cls(
             media=media,
-            output_folder=raw.get("output_folder", ""),
+            output_folder=output_folder,
             project_path=str(path),
             queue_mode=bool(raw.get("queue_mode", False)),
             version=int(raw.get("version", PROJECT_VERSION)),

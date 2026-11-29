@@ -103,7 +103,7 @@ class FrameMap:
 
 
 def create_analysis_proxy(source, target, mapping, fps, stop_cb=None,
-                          timings=None):
+                          timings=None, audio_stream_index=None):
     """Create an exact-frame, video-only concatenation for model analysis."""
     if not mapping.ranges:
         raise ValueError("At least one included sequence is required")
@@ -124,6 +124,7 @@ def create_analysis_proxy(source, target, mapping, fps, stop_cb=None,
         "fps": f"{float(fps):.12g}",
         "analysis_frames": int(mapping.analysis_frames),
         "ranges": [[item.start, item.end] for item in mapping.ranges],
+        "audio_stream_index": audio_stream_index,
     }
     try:
         cached_metadata = json.loads(
@@ -141,15 +142,23 @@ def create_analysis_proxy(source, target, mapping, fps, stop_cb=None,
             timings["analysis_proxy_cache_hit"] = True
         return target
     count = len(mapping.ranges)
+    include_audio = audio_stream_index is not None
     if count == 1:
         source_label = "[0:v]"
         prefix = ""
+        audio_source_label = f"[0:a:{max(0, int(audio_stream_index or 0))}]"
     else:
         labels = "".join(f"[s{index}]" for index in range(count))
         prefix = f"[0:v]split={count}{labels};"
         source_label = None
+        audio_labels = "".join(f"[as{index}]" for index in range(count))
+        audio_source_label = None
+        if include_audio:
+            prefix += (f"[0:a:{max(0, int(audio_stream_index or 0))}]"
+                       f"asplit={count}{audio_labels};")
     trims = []
     outputs = []
+    audio_outputs = []
     for index, frame_range in enumerate(mapping.ranges):
         input_label = source_label or f"[s{index}]"
         output_label = f"[v{index}]"
@@ -157,17 +166,34 @@ def create_analysis_proxy(source, target, mapping, fps, stop_cb=None,
             f"{input_label}trim=start_frame={frame_range.start}:"
             f"end_frame={frame_range.end},setpts=PTS-STARTPTS{output_label}")
         outputs.append(output_label)
-    concat = "".join(outputs) + f"concat=n={count}:v=1:a=0[joined]"
+        if include_audio:
+            audio_input = audio_source_label or f"[as{index}]"
+            audio_output = f"[a{index}]"
+            trims.append(
+                f"{audio_input}atrim=start={frame_range.start / float(fps):.12f}:"
+                f"end={frame_range.end / float(fps):.12f},"
+                f"asetpts=PTS-STARTPTS{audio_output}")
+            audio_outputs.append(audio_output)
+    if include_audio:
+        concat_inputs = "".join(
+            video + audio for video, audio in zip(outputs, audio_outputs))
+        concat = f"{concat_inputs}concat=n={count}:v=1:a=1[joined][outa]"
+    else:
+        concat = "".join(outputs) + f"concat=n={count}:v=1:a=0[joined]"
     graph = prefix + ";".join(
         trims + [concat, "[joined]pad=ceil(iw/2)*2:ceil(ih/2)*2[outv]"])
     command = [
         executable, "-y", "-v", "error", "-noautorotate", "-i", str(source),
-        "-filter_complex", graph, "-map", "[outv]", "-an",
+        "-filter_complex", graph, "-map", "[outv]",
         "-r", f"{float(fps):.12g}", "-fps_mode", "cfr",
         "-frames:v", str(mapping.analysis_frames),
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "0",
         "-pix_fmt", "yuv420p",
     ]
+    if include_audio:
+        command.extend(["-map", "[outa]", "-c:a", "flac"])
+    else:
+        command.append("-an")
     build_path = target_path.with_name(
         f"{target_path.stem}.building-{uuid.uuid4().hex}{target_path.suffix}")
     command.append(str(build_path))
@@ -219,7 +245,10 @@ def create_playback_proxy(source, target, fps, total_frames, stop_cb=None,
     Path(target).parent.mkdir(parents=True, exist_ok=True)
     command = [
         executable, "-y", "-v", "error", "-noautorotate", "-i", str(source),
-        "-map", "0:v:0", "-map", "0:a:0?",
+        # Keep every audio stream.  Audio Detection lets the user choose a
+        # track, and the playback proxy must expose the same choice instead of
+        # silently collapsing playback to the first stream.
+        "-map", "0:v:0", "-map", "0:a?",
         "-vf", "scale=960:540:force_original_aspect_ratio=decrease:force_divisible_by=2",
         "-r", f"{float(fps):.12g}", "-fps_mode", "cfr",
         "-frames:v", str(max(1, int(total_frames))),

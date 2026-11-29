@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from datetime import datetime
@@ -19,6 +20,28 @@ from scenespy.qt_app import (ScenespyApp, configure_menu_bar,
 
 
 class ProjectModelTests(unittest.TestCase):
+    def test_project_load_uses_portable_media_path_and_ignores_future_fields(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            media_path = root / "media" / "video.mp4"
+            media_path.parent.mkdir()
+            media_path.write_bytes(b"video")
+            project_path = root / "portable.scenespy"
+            ScenespyProject(media=[MediaItem(
+                str(media_path), 1.0, 25.0, 25)]).save(project_path)
+            payload = json.loads(project_path.read_text(encoding="utf-8"))
+            payload["media"][0]["path"] = "Z:\\missing\\video.mp4"
+            payload["media"][0]["future_media_field"] = True
+            payload["media"][0]["cuts"] = [{
+                "frame": 12, "future_cut_field": "ignored"}]
+            project_path.write_text(
+                json.dumps(payload), encoding="utf-8")
+
+            restored = ScenespyProject.load(project_path)
+
+        self.assertEqual(Path(restored.media[0].path), media_path)
+        self.assertEqual(restored.media[0].cuts[0].frame, 12)
+
     def test_project_round_trip_preserves_individual_export_size(self):
         media = MediaItem(
             "video.mp4", duration=1, fps=25, total_frames=25,
@@ -53,11 +76,12 @@ class ProjectModelTests(unittest.TestCase):
             names = {
                 mode: Path(next_output_path(
                     folder, mode, "Normal", "cpu", moment)).name
-                for mode in ("scene", "interval", "faces")
+                for mode in ("scene", "audio", "interval", "faces")
             }
 
         self.assertEqual(names["scene"], "SD_20261116_160943_Normal_cpu")
         self.assertEqual(names["interval"], "ES_20261116_160943_Normal_cpu")
+        self.assertEqual(names["audio"], "AD_20261116_160943_Normal_cpu")
         self.assertEqual(names["faces"], "FD_20261116_160943_Normal_cpu")
         self.assertNotIn("987", " ".join(names.values()))
 

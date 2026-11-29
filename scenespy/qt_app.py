@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import copy
 import hashlib
+import math
 import os
 import platform
 import re
@@ -25,7 +26,7 @@ import av
 import cv2
 import qtawesome as qta
 
-from PySide6.QtCore import (QEasingCurve, QEvent, QPoint, QPointF, QProcess, QProcessEnvironment, QPropertyAnimation,
+from PySide6.QtCore import (QEasingCurve, QEvent, QLocale, QPoint, QPointF, QProcess, QProcessEnvironment, QPropertyAnimation,
                             QRect, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, QVariantAnimation,
                             Signal)
 from PySide6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QFontDatabase,
@@ -35,11 +36,11 @@ from PySide6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QFo
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGraphicsItem, QGraphicsLineItem,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QGraphicsItem, QGraphicsLineItem,
     QGraphicsOpacityEffect,
     QGraphicsRectItem, QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSlider,
-    QScrollBar, QSizePolicy, QSpinBox, QSplitter, QStackedLayout, QStatusBar, QStyle,
+    QDoubleSpinBox, QRadioButton, QScrollBar, QSizePolicy, QSpinBox, QSplitter, QStackedLayout, QStatusBar, QStyle,
     QStyleOptionFrame,
     QStyleOptionSlider, QToolButton, QVBoxLayout, QWidget, QWidgetAction,
 )
@@ -49,6 +50,7 @@ from . import __version__
 from . import shared as runtime_shared
 from .project import CutEvent, FaceEvent, MediaItem, ScenespyProject
 from .face_engine import FaceDetectionEngine, draw_face_marker
+from .audio_engine import AudioDetectionEngine
 from .frame_map import FrameMap, create_analysis_proxy, create_playback_proxy
 from .scene_engine import SceneEngine
 from .shared import (ACCEL_OPTIONS, ACCENT, ALLOWED_VIDEO_EXTENSIONS, BG_CARD, BG_MAIN,
@@ -76,6 +78,7 @@ SCENE_PALETTE = (
 
 MODE_TOOLTIPS = {
     "scene": "Finds visual scene changes and exports each detected scene as a clip.",
+    "audio": "Finds contextual audio activity and selects those regions for export.",
     "interval": "Splits the video into equal-length clips using the seconds value below.",
     "faces": "Scans video frames for human faces and saves the best facial images.",
 }
@@ -822,6 +825,254 @@ class ProcessingPreviewLabel(QLabel):
         painter.drawRect(marker)
 
 
+class AudioLevelPreview(QWidget):
+    """Small, paint-only dBFS monitor backed by the analyzed audio envelope."""
+    DB_FLOOR = -72.0
+    WINDOW_SECONDS = 6.0
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._media = None
+        self._seconds = 0.0
+        self._sample_index = None
+        self._view_range = None
+        self._envelope_cache_key = None
+        self._envelope_cache = ()
+        self.setMinimumWidth(0)
+        self.setFixedHeight(128)
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_media(self, media):
+        if media is self._media:
+            return
+        self._media = media
+        self._sample_index = None
+        self._envelope_cache_key = None
+        self._envelope_cache = ()
+        self.update()
+
+    def set_position(self, seconds):
+        seconds = max(0.0, float(seconds))
+        step = float(getattr(self._media, "audio_window_seconds", 0.0) or 0.0)
+        sample_index = int(seconds / step) if step > 0 else None
+        if sample_index == self._sample_index:
+            return
+        self._seconds = seconds
+        self._sample_index = sample_index
+        self.update()
+
+    def set_view_range(self, start_seconds=None, end_seconds=None):
+        view_range = None
+        if start_seconds is not None and end_seconds is not None:
+            start = float(start_seconds)
+            end = max(start, float(end_seconds))
+            if end > start:
+                view_range = (start, end)
+        if view_range != self._view_range:
+            self._view_range = view_range
+            self._envelope_cache_key = None
+            self._envelope_cache = ()
+            self.update()
+
+    def resizeEvent(self, event):
+        self._envelope_cache_key = None
+        self._envelope_cache = ()
+        super().resizeEvent(event)
+
+    @classmethod
+    def _db_y(cls, dbfs, graph, floor=None):
+        floor = cls.DB_FLOOR if floor is None else float(floor)
+        level = max(0.0, min(1.0, (float(dbfs) - floor) / -floor))
+        return graph.bottom() - level * graph.height()
+
+    @classmethod
+    def _display_floor(cls, peak_dbfs, threshold_dbfs=None):
+        """Choose a truthful 12 dB grid focused on the useful upper range."""
+        desired = math.floor((float(peak_dbfs) - 24.0) / 12.0) * 12.0
+        if threshold_dbfs is not None:
+            # Always reserve at least one complete division below the
+            # detector threshold.  This keeps the same meaningful scale in
+            # live and selected-clip views instead of squeezing the red area.
+            threshold_floor = math.floor(
+                (float(threshold_dbfs) - 12.0) / 12.0) * 12.0
+            desired = min(desired, threshold_floor)
+        return max(cls.DB_FLOOR, min(-24.0, desired))
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        outer = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+        painter.setPen(QPen(QColor("#45484e"), 1))
+        painter.setBrush(QColor("#25282c"))
+        painter.drawRoundedRect(outer, 7, 7)
+
+        media = self._media
+        levels = getattr(media, "audio_levels", None) if media else None
+        step = float(getattr(media, "audio_window_seconds", 0.0) or 0.0)
+        if not levels or step <= 0:
+            painter.setPen(QColor("#8b949f"))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                             "Audio levels unavailable")
+            return
+
+        # Keep labels inside the plot so the waveform uses almost the complete
+        # card.  This produces the intended visual zoom without changing the
+        # fixed, truthful dBFS scale.
+        graph = QRectF(6, 19, max(1, self.width() - 12),
+                       max(1, self.height() - 27))
+        duration = max(step, float(getattr(media, "duration", 0.0) or
+                                   len(levels) * step))
+        if self._view_range is not None:
+            start = self._view_range[0]
+            end = max(start + step, self._view_range[1])
+            span = max(step, end - start)
+        else:
+            span = min(duration, self.WINDOW_SECONDS)
+            start = max(0.0, min(self._seconds - span / 2,
+                                 max(0.0, duration - span)))
+            end = start + span
+
+        data_start = max(0.0, min(duration, start))
+        data_end = max(data_start, min(duration, end))
+        first = max(0, int(data_start / step))
+        last = min(
+            len(levels), max(first + 1, int(math.ceil(data_end / step))))
+        max_points = max(2, int(graph.width()))
+        cache_key = (id(media), first, last, max_points)
+        if cache_key != self._envelope_cache_key:
+            sample_count = max(0, last - first)
+            if sample_count <= max_points:
+                values = tuple(levels[first:last])
+            else:
+                values = tuple(
+                    max(levels[
+                        first + index * sample_count // max_points:
+                        max(first + index * sample_count // max_points + 1,
+                            first + (index + 1) * sample_count // max_points)])
+                    for index in range(max_points))
+            self._envelope_cache_key = cache_key
+            self._envelope_cache = values
+        values = self._envelope_cache
+        stats = getattr(media, "audio_stats", {}) or {}
+        peak = stats.get("peak_dbfs")
+        if peak is None:
+            peak = max(values) if values else 0.0
+        threshold = stats.get("threshold_dbfs")
+        display_floor = self._display_floor(peak, threshold)
+
+        label_font = QFont(painter.font())
+        label_font.setPointSizeF(max(7.0, label_font.pointSizeF() - 1.0))
+        painter.setFont(label_font)
+        grid_levels = [float(value) for value in range(
+            0, int(display_floor) - 1, -12)]
+        major_levels = {0.0, display_floor}
+        major_levels.update(level for level in grid_levels
+                            if abs(level) % 24 == 0)
+        for dbfs in grid_levels:
+            y = self._db_y(dbfs, graph, display_floor)
+            major = dbfs in major_levels
+            painter.setPen(QPen(
+                QColor(120, 128, 139, 42 if major else 22), 1))
+            painter.drawLine(QPointF(graph.left(), y),
+                             QPointF(graph.right(), y))
+            painter.setPen(QColor("#7d8794" if major else "#606975"))
+            painter.drawText(QRectF(
+                                 graph.left() + 3, y - 7, 27, 14),
+                             Qt.AlignmentFlag.AlignLeft |
+                             Qt.AlignmentFlag.AlignVCenter,
+                             str(int(dbfs)))
+
+        if threshold is not None and float(threshold) >= display_floor:
+            threshold_y = self._db_y(
+                float(threshold), graph, display_floor)
+            painter.setPen(QPen(QColor(243, 212, 95, 105), 1,
+                                Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(graph.left(), threshold_y),
+                             QPointF(graph.right(), threshold_y))
+
+        points = []
+        count = len(values)
+        waveform_left = graph.left() + (
+            (data_start - start) / max(step, span)) * graph.width()
+        waveform_right = graph.left() + (
+            (data_end - start) / max(step, span)) * graph.width()
+        for index, dbfs in enumerate(values):
+            x = waveform_left + (waveform_right - waveform_left) * index / max(
+                1, count - 1)
+            y = self._db_y(dbfs, graph, display_floor)
+            points.append((QPointF(x, y), float(dbfs)))
+        painter.save()
+        painter.setClipRect(graph.adjusted(-1, -1, 1, 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if threshold is None:
+            path = QPainterPath()
+            for index, (point, _dbfs) in enumerate(points):
+                path.moveTo(point) if index == 0 else path.lineTo(point)
+            painter.setPen(QPen(QColor(255, 255, 255, 178), 1.2))
+            painter.drawPath(path)
+        else:
+            threshold_value = float(threshold)
+            above_path = QPainterPath()
+            below_path = QPainterPath()
+
+            def add_segment(path, start_point, end_point):
+                path.moveTo(start_point)
+                path.lineTo(end_point)
+
+            for (first_point, first_db), (second_point, second_db) in zip(
+                    points, points[1:]):
+                first_below = first_db < threshold_value
+                second_below = second_db < threshold_value
+                if first_below == second_below:
+                    add_segment(
+                        below_path if first_below else above_path,
+                        first_point, second_point)
+                    continue
+                ratio = ((threshold_value - first_db) /
+                         (second_db - first_db))
+                crossing = QPointF(
+                    first_point.x() +
+                    (second_point.x() - first_point.x()) * ratio,
+                    first_point.y() +
+                    (second_point.y() - first_point.y()) * ratio)
+                add_segment(
+                    below_path if first_below else above_path,
+                    first_point, crossing)
+                add_segment(
+                    above_path if first_below else below_path,
+                    crossing, second_point)
+            painter.setPen(QPen(QColor(239, 83, 93, 235), 1.25))
+            painter.drawPath(below_path)
+            painter.setPen(QPen(QColor(255, 255, 255, 178), 1.2))
+            painter.drawPath(above_path)
+
+        cursor_x = graph.left() + ((self._seconds - start) /
+                                   max(step, span)) * graph.width()
+        cursor_x = max(graph.left(), min(graph.right(), cursor_x))
+        current_index = max(0, min(
+            len(levels) - 1, int(self._seconds / step)))
+        current_db = float(levels[current_index])
+        cursor_y = self._db_y(current_db, graph, display_floor)
+        painter.setPen(QPen(QColor(66, 149, 221, 150), 1,
+                            Qt.PenStyle.DashLine))
+        painter.drawLine(QPointF(cursor_x, graph.top()),
+                         QPointF(cursor_x, graph.bottom()))
+        painter.setPen(QPen(QColor("#1f2937"), 1))
+        painter.setBrush(QColor("#f8fafc"))
+        painter.drawEllipse(QPointF(cursor_x, cursor_y), 2.8, 2.8)
+        painter.restore()
+
+        painter.setPen(QColor("#9ca3af"))
+        header = f"{current_db:.1f} dBFS"
+        if threshold is not None:
+            header += f"  ·  threshold {float(threshold):.1f}"
+        painter.drawText(QRectF(graph.left(), 3, graph.width(), 16),
+                         Qt.AlignmentFlag.AlignRight |
+                         Qt.AlignmentFlag.AlignVCenter,
+                         header)
+
+
 class FaceCropEditor(ProcessingPreviewLabel):
     cropChanged = Signal(object)
 
@@ -960,6 +1211,12 @@ class FaceCropEditor(ProcessingPreviewLabel):
 
 class FramedComboBox(QComboBox):
     """Combo box with a final overlay frame immune to Qt subcontrol clipping."""
+    def set_muted_suffix(self, text=""):
+        text = str(text or "")
+        if text != str(self.property("mutedSuffix") or ""):
+            self.setProperty("mutedSuffix", text)
+            self.update()
+
     def paintEvent(self, event):
         super().paintEvent(event)
         if not self.isEnabled():
@@ -972,6 +1229,18 @@ class FramedComboBox(QComboBox):
             color = QColor("#4a4e55")
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        suffix = str(self.property("mutedSuffix") or "")
+        if suffix:
+            left = 10 + self.fontMetrics().horizontalAdvance(
+                self.currentText()) + 4
+            suffix_rect = QRectF(
+                left, 0, max(0, self.width() - left - 28), self.height())
+            painter.setPen(QColor("#7d8794" if self.isEnabled()
+                                  else "#5d626a"))
+            painter.drawText(
+                suffix_rect,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                suffix)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(color, 1.0))
         left_inset = 1.5 if self.property("protectLeftBorder") else .5
@@ -1252,6 +1521,7 @@ class Task(QThread):
     preview = Signal(object, float)
     face_found = Signal(object, object)
     segments_found = Signal(object, object)
+    audio_waveform = Signal(object, object)
     media_started = Signal(object)
     media_analyzed = Signal(object)
     media_finished = Signal(object, bool, object)
@@ -1553,6 +1823,12 @@ class PreviewAdapter:
                 seconds = self.frame_map.seconds_to_source(seconds, self.fps)
             self.task.preview.emit(image.copy(), float(seconds))
 
+    def update_position(self, seconds):
+        if self.enabled:
+            if self.frame_map is not None:
+                seconds = self.frame_map.seconds_to_source(seconds, self.fps)
+            self.task.preview.emit(None, float(seconds))
+
     def update_info(self, _text):
         pass
 
@@ -1788,15 +2064,22 @@ class FaceChip(QGraphicsRectItem):
 
 
 class SceneSegmentItem(QGraphicsRectItem):
-    def __init__(self, rect, color, tooltip):
+    def __init__(self, rect, color, hover_text, waveform=None, timeline=None,
+                 waveform_threshold=None):
         super().__init__(*rect)
         self.base_color = QColor(color)
+        self.timeline = timeline
+        self.hover_text = str(hover_text or "")
         self.direct_hover = False
         self.linked_hover = False
         self.context_selected = False
+        self.waveform = tuple(waveform or ())
+        self.waveform_threshold = waveform_threshold
         self.setAcceptHoverEvents(True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
-        self.setToolTip(tooltip)
+        # Segment details are shown in the footer. Native tooltips would cover
+        # the precise time/dB bubble displayed beside the cursor.
+        self.setToolTip("")
         self._refresh()
 
     def _refresh(self):
@@ -1810,6 +2093,117 @@ class SceneSegmentItem(QGraphicsRectItem):
     def paint(self, painter, option, widget=None):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         super().paint(painter, option, widget)
+        if len(self.waveform) > 1:
+            item_rect = self.rect()
+            waveform_origin = item_rect.left()
+            # Keep waveform geometry local to the sequence.  Large absolute
+            # QPainterPath coordinates can silently stop rasterizing after a
+            # deeply scrolled zoom on some Qt paint backends.
+            graph = QRectF(
+                2.0, item_rect.top() + 9.0,
+                max(0.0, item_rect.width() - 4.0),
+                max(0.0, item_rect.height() - 14.0))
+            path = QPainterPath()
+            positioned = isinstance(self.waveform[0], (tuple, list))
+            first_wave_x = None
+            last_wave_x = None
+            for index, sample in enumerate(self.waveform):
+                if positioned:
+                    relative_x, value = sample
+                    x = float(relative_x)
+                else:
+                    value = sample
+                    x = graph.left() + graph.width() * index / max(
+                        1, len(self.waveform) - 1)
+                x = max(graph.left(), min(graph.right(), x))
+                level = max(0.0, min(1.0, float(value)))
+                y = graph.bottom() - level * graph.height()
+                if first_wave_x is None:
+                    first_wave_x = x
+                last_wave_x = x
+                if index == 0:
+                    path.moveTo(x, y)
+                else:
+                    path.lineTo(x, y)
+            fill_path = QPainterPath(path)
+            fill_path.lineTo(last_wave_x, graph.bottom())
+            fill_path.lineTo(first_wave_x, graph.bottom())
+            fill_path.closeSubpath()
+            painter.save()
+            painter.translate(waveform_origin, 0.0)
+            waveform_fill = QLinearGradient(
+                QPointF(0, graph.top()), QPointF(0, graph.bottom()))
+            waveform_fill.setColorAt(0.0, QColor(255, 255, 255, 26))
+            waveform_fill.setColorAt(1.0, QColor(255, 255, 255, 2))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(waveform_fill)
+            painter.drawPath(fill_path)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            threshold = self.waveform_threshold
+            if threshold is None:
+                painter.setPen(QPen(QColor(255, 255, 255, 178), 1.2))
+                painter.drawPath(path)
+            else:
+                threshold = max(0.0, min(1.0, float(threshold)))
+                above_path = QPainterPath()
+                below_path = QPainterPath()
+                above_last = None
+                below_last = None
+                samples = []
+                for index, sample in enumerate(self.waveform):
+                    if positioned:
+                        relative_x, value = sample
+                        x = float(relative_x)
+                    else:
+                        value = sample
+                        x = graph.left() + graph.width() * index / max(
+                            1, len(self.waveform) - 1)
+                    x = max(graph.left(), min(graph.right(), x))
+                    level = max(0.0, min(1.0, float(value)))
+                    samples.append((QPointF(
+                        x, graph.bottom() - level * graph.height()), level))
+                for (first_point, first_level), (
+                        second_point, second_level) in zip(
+                            samples, samples[1:]):
+                    first_below = first_level < threshold
+                    second_below = second_level < threshold
+                    if first_below == second_below:
+                        target = below_path if first_below else above_path
+                        last_point = below_last if first_below else above_last
+                        if last_point is None or last_point != first_point:
+                            target.moveTo(first_point)
+                        target.lineTo(second_point)
+                        if first_below:
+                            below_last = second_point
+                        else:
+                            above_last = second_point
+                        continue
+                    ratio = ((threshold - first_level) /
+                             (second_level - first_level))
+                    crossing = QPointF(
+                        first_point.x() +
+                        (second_point.x() - first_point.x()) * ratio,
+                        first_point.y() +
+                        (second_point.y() - first_point.y()) * ratio)
+                    first_path = below_path if first_below else above_path
+                    second_path = above_path if first_below else below_path
+                    first_last = below_last if first_below else above_last
+                    if first_last is None or first_last != first_point:
+                        first_path.moveTo(first_point)
+                    first_path.lineTo(crossing)
+                    second_path.moveTo(crossing)
+                    second_path.lineTo(second_point)
+                    if first_below:
+                        below_last = crossing
+                        above_last = second_point
+                    else:
+                        above_last = crossing
+                        below_last = second_point
+                painter.setPen(QPen(QColor(239, 83, 93, 235), 1.25))
+                painter.drawPath(below_path)
+                painter.setPen(QPen(QColor(255, 255, 255, 178), 1.2))
+                painter.drawPath(above_path)
+            painter.restore()
         header = QRectF(
             self.rect().left() + .5, self.rect().top() + .5,
             max(0.0, self.rect().width() - 1), 5)
@@ -1874,12 +2268,16 @@ class SceneSegmentItem(QGraphicsRectItem):
     def hoverEnterEvent(self, event):
         self.direct_hover = True
         self._refresh()
+        if self.timeline and self.hover_text:
+            self.timeline.segmentHovered.emit(self.hover_text)
         super().hoverEnterEvent(event)
 
     def hoverLeaveEvent(self, event):
         self.direct_hover = False
         self.unsetCursor()
         self._refresh()
+        if self.timeline:
+            self.timeline.segmentHovered.emit("")
         super().hoverLeaveEvent(event)
 
 
@@ -2197,6 +2595,7 @@ class TimelineView(QGraphicsView):
     cutRemoveRequested = Signal(object)
     cutMoved = Signal(object)
     selectionCleared = Signal()
+    segmentHovered = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -2215,6 +2614,12 @@ class TimelineView(QGraphicsView):
         self._indicator_items = []
         self._indicator_lefts = []
         self._active_indicator_items = set()
+        self._pending_audio_indicator = None
+        self._audio_indicator_timer = QTimer(self)
+        self._audio_indicator_timer.setSingleShot(True)
+        self._audio_indicator_timer.setInterval(180)
+        self._audio_indicator_timer.timeout.connect(
+            self._show_pending_audio_indicator)
         self._selected_segment_index = None
         self._clip_thumbnail_cache = OrderedDict()
         self._clip_thumbnail_source_frames = OrderedDict()
@@ -2242,10 +2647,12 @@ class TimelineView(QGraphicsView):
         self._viewport_rebuild_timer.setInterval(40)
         self._viewport_rebuild_timer.timeout.connect(
             self._rebuild_visible_timeline)
+        self._suppress_viewport_rebuild = False
         self.horizontalScrollBar().valueChanged.connect(
             self._schedule_viewport_rebuild)
         self._wheel_zoom_factor = 1.0
         self._wheel_zoom_x = None
+        self._zoom_target_visible_rect = None
         self._wheel_zoom_timer = QTimer(self)
         self._wheel_zoom_timer.setSingleShot(True)
         self._wheel_zoom_timer.setInterval(50)
@@ -2255,10 +2662,12 @@ class TimelineView(QGraphicsView):
         self._live_face_lane_right_edges = []
         self._live_segment_media_id = None
         self._live_segment_cuts = None
+        self._live_segment_excluded = None
         self._live_segment_removed = None
         self._live_segment_load_thumbnails = False
         self._clip_duration_label = None
         self._hover_guide = None
+        self._audio_hover_dot = None
         self._hover_time_bubble = QLabel(None, floating_time_bubble_flags())
         self._hover_time_bubble.setAttribute(
             Qt.WidgetAttribute.WA_ShowWithoutActivating)
@@ -2292,7 +2701,8 @@ class TimelineView(QGraphicsView):
         self.rebuild()
 
     def _schedule_viewport_rebuild(self, _value=None):
-        if self._large_timeline and self.media:
+        if (not self._suppress_viewport_rebuild and
+                self._large_timeline and self.media):
             self._viewport_rebuild_timer.start()
 
     def _rebuild_visible_timeline(self):
@@ -2304,9 +2714,17 @@ class TimelineView(QGraphicsView):
             self.show_live_segments(
                 self.media, self._live_segment_cuts,
                 self._live_segment_removed or [],
+                excluded=self._live_segment_excluded or [],
                 load_thumbnails=self._live_segment_load_thumbnails)
         else:
             self.rebuild()
+
+    def _viewport_scene_rect(self):
+        """Return the visible timeline rect from its canonical scroll state."""
+        return QRectF(
+            float(self.horizontalScrollBar().value()), 0.0,
+            float(self.viewport().width()),
+            max(1.0, float(self.scene().sceneRect().height())))
 
     def set_media(self, media):
         changed = media is not self.media
@@ -2333,14 +2751,41 @@ class TimelineView(QGraphicsView):
             self.rebuild()
             return
         removed = set(self.media.removed_segments)
+        excluded = set(self.media.excluded_segments)
         visible_frames = sum(
             end - start
             for index, (start, end) in enumerate(self.media.segments(), 1)
-            if index not in removed)
+            if index not in removed and not (
+                self.media.mode == "audio" and (
+                    (index in excluded and
+                     not self.media.show_disabled_audio) or
+                    (index not in excluded and
+                     not self.media.show_enabled_audio))))
         duration = visible_frames / max(self.media.fps, 0.001)
         self.pixels_per_second = max(
             0.05, (self.viewport().width() - 20) / max(0.001, duration))
-        self.rebuild()
+        # A newly selected project must not inherit the previous timeline's
+        # deeply zoomed scroll position.  Rebuild for the first viewport and
+        # move the real QGraphicsView there in the same operation, otherwise
+        # the new scene can be sampled off-screen until the next zoom event.
+        if (hasattr(self, "horizontalScrollBar") and
+                hasattr(self, "_zoom_target_visible_rect")):
+            self._viewport_rebuild_timer.stop()
+            self._zoom_target_visible_rect = QRectF(
+                0.0, 0.0, float(self.viewport().width()),
+                max(1.0, float(self.scene().sceneRect().height())))
+            self._suppress_viewport_rebuild = True
+            try:
+                self.rebuild()
+                self.setSceneRect(self.scene().sceneRect())
+                self.horizontalScrollBar().setValue(0)
+            finally:
+                self._suppress_viewport_rebuild = False
+                self._zoom_target_visible_rect = None
+            self.scene().invalidate()
+            self.viewport().update()
+        else:
+            self.rebuild()
 
     def _clip_thumbnails(self, frames, frame_ends=None):
         """Decode tiny timeline thumbnails once and reuse them across rebuilds."""
@@ -2440,6 +2885,7 @@ class TimelineView(QGraphicsView):
                     self.show_live_segments(
                         self.media, self._live_segment_cuts,
                         self._live_segment_removed or [],
+                        excluded=self._live_segment_excluded or [],
                         load_thumbnails=self._live_segment_load_thumbnails)
                 else:
                     self.rebuild()
@@ -2574,16 +3020,124 @@ class TimelineView(QGraphicsView):
         self.playhead = None
         self.scene().clear()
 
+    def _audio_waveform(self, start_frame, end_frame, display_width):
+        """Return a globally anchored dB envelope clipped by one segment."""
+        media = self.media
+        if (not media or media.mode != "audio" or
+                not media.audio_levels or media.audio_window_seconds <= 0):
+            return ()
+        if hasattr(self, "x_for_frame") and hasattr(self, "seconds_for_x"):
+            start_x = float(self.x_for_frame(start_frame))
+            end_x = float(self.x_for_frame(end_frame))
+            step = float(media.audio_window_seconds)
+            effective_pps = (
+                float(self.content_width) /
+                max(.001, float(self._display_duration))
+                if (hasattr(self, "content_width") and
+                    hasattr(self, "_display_duration")) else 0.0)
+            # Never synthesize more horizontal points than the analyzed
+            # envelope actually owns.  At high zoom one audio window spans
+            # several pixels; repeating it every 2 px only bloats QPainterPath
+            # and can exceed backend path complexity on some GPUs.
+            column_width = max(2.0, effective_pps * step)
+            render_left, render_right = start_x, end_x
+            if hasattr(self, "mapToScene") and hasattr(self, "viewport"):
+                visible = (self._zoom_target_visible_rect
+                           if self._zoom_target_visible_rect is not None else
+                           self._viewport_scene_rect())
+                # Zoom keeps the source point under the mouse by moving the
+                # scrollbar after rebuild.  Keep a bounded multi-viewport
+                # margin so that final anchored area already owns waveform
+                # points, avoiding a gradient-only transient frame.
+                overscan = max(160.0, visible.width() * 3.0)
+                render_left = max(start_x, visible.left() - overscan)
+                render_right = min(end_x, visible.right() + overscan)
+                if render_right < render_left:
+                    return ()
+            # Bins belong to the timeline, not to a clip.  Including the bins
+            # on either side lets the item's clip rect reveal the same
+            # continuous curve regardless of where a cut boundary lands.
+            first_column = math.floor(render_left / column_width) - 1
+            last_column = math.ceil(render_right / column_width) + 1
+            points = []
+            for column in range(first_column, last_column + 1):
+                left_x = column * column_width
+                right_x = left_x + column_width
+                left_seconds = self.seconds_for_x(left_x)
+                right_seconds = self.seconds_for_x(right_x)
+                low_seconds, high_seconds = sorted(
+                    (left_seconds, right_seconds))
+                first = max(0, int(low_seconds / step))
+                last = min(
+                    len(media.audio_levels),
+                    max(first + 1, int(math.ceil(high_seconds / step))))
+                if first >= len(media.audio_levels):
+                    break
+                value = max(media.audio_levels[first:last])
+                points.append((
+                    left_x + column_width / 2 - start_x,
+                    TimelineView._audio_visual_level(value)))
+            return tuple(points)
+
+        # Lightweight fallback used by non-widget callers and unit tests.
+        start_seconds = media.seconds_for_frame(start_frame)
+        end_seconds = media.seconds_for_frame(end_frame)
+        step = float(media.audio_window_seconds)
+        first = max(0, int(start_seconds / step))
+        last = min(len(media.audio_levels),
+                   max(first + 1, int(math.ceil(end_seconds / step))))
+        values = media.audio_levels[first:last]
+        if not values:
+            return ()
+        point_count = max(2, min(len(values), int(max(2.0, display_width / 2))))
+        if len(values) > point_count:
+            envelope = []
+            for index in range(point_count):
+                left = index * len(values) // point_count
+                right = max(left + 1, (index + 1) * len(values) // point_count)
+                envelope.append(max(values[left:right]))
+            values = envelope
+        return tuple(TimelineView._audio_visual_level(value)
+                     for value in values)
+
+    def refresh_live_audio_waveform(self):
+        """Update only existing segment paths during streaming analysis."""
+        if not self.media or self.media.mode != "audio":
+            return
+        for item in self.scene().items():
+            if not isinstance(item, SceneSegmentItem):
+                continue
+            item.waveform = tuple(self._audio_waveform(
+                item.start_frame, item.end_frame, item.rect().width()))
+            # Detection/threshold classification is intentionally finalized
+            # only after the complete track has been analyzed.
+            item.waveform_threshold = None
+            item.update()
+        self.viewport().update()
+
+    @staticmethod
+    def _audio_visual_level(dbfs):
+        """Map dBFS to a legible height while retaining the real level order."""
+        # A -72 dBFS floor keeps quiet material visible in the narrow lane.
+        # The gentle display gamma reveals low-level differences without
+        # changing the dB value reported to the user on hover.
+        normalized = max(0.0, min(1.0, (float(dbfs) + 72.0) / 72.0))
+        return normalized ** .8
+
     def rebuild(self):
+        self._audio_indicator_timer.stop()
+        self._pending_audio_indicator = None
         self._live_face_media_id = None
         self._live_face_ids = set()
         self._live_face_lane_right_edges = []
         self._live_segment_media_id = None
         self._live_segment_cuts = None
+        self._live_segment_excluded = None
         self._live_segment_removed = None
         self._live_segment_load_thumbnails = False
         self._clip_duration_label = None
         self._hover_guide = None
+        self._audio_hover_dot = None
         self._hover_time_bubble.hide()
         self._clear_scene_items()
         self._indicator_items = []
@@ -2598,6 +3152,15 @@ class TimelineView(QGraphicsView):
         boundaries = [0, *(event.frame for event in sorted(
             self.media.cuts, key=lambda cut: cut.frame)), self.media.total_frames]
         removed = set(self.media.removed_segments)
+        hidden = set(removed)
+        if self.media.mode == "audio":
+            excluded = set(self.media.excluded_segments)
+            hidden.update(
+                index for index in range(1, len(boundaries))
+                if ((index in excluded and
+                     not self.media.show_disabled_audio) or
+                    (index not in excluded and
+                     not self.media.show_enabled_audio)))
         self._visible_layout = []
         self._layout_source_starts = []
         self._layout_source_ends = []
@@ -2605,7 +3168,7 @@ class TimelineView(QGraphicsView):
         self._layout_display_ends = []
         display_start = 0.0
         for index, (start, end) in enumerate(zip(boundaries, boundaries[1:]), 1):
-            if index in removed:
+            if index in hidden:
                 continue
             source_start = self.media.seconds_for_frame(start)
             source_end = self.media.seconds_for_frame(end)
@@ -2627,8 +3190,9 @@ class TimelineView(QGraphicsView):
             len(self._visible_layout) > self._max_rendered_segments)
         rendered_layout = self._visible_layout
         if self._large_timeline:
-            visible_rect = self.mapToScene(
-                self.viewport().rect()).boundingRect()
+            visible_rect = (self._zoom_target_visible_rect
+                            if self._zoom_target_visible_rect is not None else
+                            self._viewport_scene_rect())
             overscan = max(100.0, visible_rect.width() * 0.5)
             visible_left = visible_rect.left() - overscan
             visible_right = visible_rect.right() + overscan
@@ -2662,7 +3226,7 @@ class TimelineView(QGraphicsView):
         has_sequences = self.media.analyzed or bool(self.media.cuts)
         clip_thumbnails = (self._clip_thumbnails(clip_frames, clip_ends)
                            if self.media.analyzed and
-                           self.media.mode != "faces" and
+                           self.media.mode not in ("faces", "audio") and
                            len(rendered_layout) <= self._max_thumbnail_segments
                            else {})
         segment_colors = (self._segment_colors(len(boundaries) - 1)
@@ -2673,11 +3237,20 @@ class TimelineView(QGraphicsView):
             segment_enabled = index not in self.media.excluded_segments
             x = self.x_for_frame(start)
             width = max(1, self.x_for_frame(end) - x)
-            tooltip = (f"Scene {index} · "
+            segment_noun = (
+                "Audio region" if self.media.mode == "audio" else "Scene")
+            tooltip = (f"{segment_noun} {index} · "
                        f"{self.display_timecode(self.media.seconds_for_frame(start), self.media.duration)} – "
                        f"{self.display_timecode(self.media.seconds_for_frame(end), self.media.duration)}")
+            threshold_dbfs = (self.media.audio_stats or {}).get(
+                "threshold_dbfs") if self.media.mode == "audio" else None
+            waveform_threshold = (
+                self._audio_visual_level(threshold_dbfs)
+                if threshold_dbfs is not None else None)
             segment = SceneSegmentItem(
-                (x, 35, width, segment_height), segment_colors[index - 1], tooltip)
+                (x, 35, width, segment_height), segment_colors[index - 1],
+                tooltip, self._audio_waveform(start, end, width), self,
+                waveform_threshold)
             segment.setFlag(
                 QGraphicsItem.GraphicsItemFlag.ItemIsSelectable,
                 self.clip_selection_available())
@@ -2710,9 +3283,13 @@ class TimelineView(QGraphicsView):
                     clip_thumbnails.get(clip_preview_frame(start, end)),
                     segment_enabled,
                     segment_colors[index - 1])
+                audio_indicator = self.media.mode == "audio"
+                if audio_indicator:
+                    chip.hide()
                 self.scene().addItem(chip)
                 self._indicator_items.append(
-                    (x, x + TIMELINE_INDICATOR_WIDTH, chip))
+                    (x, self.x_for_frame(end) if audio_indicator else
+                     x + TIMELINE_INDICATOR_WIDTH, chip))
         name = self.scene().addSimpleText(Path(self.media.path).name)
         name.setFont(QFont("JetBrains Mono", 8))
         name_width = max(1.0, name.boundingRect().width())
@@ -2728,15 +3305,17 @@ class TimelineView(QGraphicsView):
         name.setZValue(2)
         drawn_handle_positions = set()
         ordered_cuts = sorted(self.media.cuts, key=lambda cut: cut.frame)
-        visible_scene_rect = self.mapToScene(
-            self.viewport().rect()).boundingRect()
+        visible_scene_rect = (
+            self._zoom_target_visible_rect
+            if self._zoom_target_visible_rect is not None else
+            self._viewport_scene_rect())
         handle_overscan = max(100.0, visible_scene_rect.width() * 0.5)
         for boundary_index, event in enumerate(ordered_cuts, 1):
             # A removed interval is already a ripple join.  Its source-side
             # boundaries collapse onto the same display point and must not be
             # draggable as if they were an ordinary visible cut.
-            if (boundary_index in removed or
-                    boundary_index + 1 in removed):
+            if (boundary_index in hidden or
+                    boundary_index + 1 in hidden):
                 continue
             handle_x = self.x_for_frame(event.frame)
             if (self._dense_timeline or
@@ -2849,6 +3428,8 @@ class TimelineView(QGraphicsView):
         """Clear old clip indicators while preserving the project timeline."""
         if media is not self.media:
             return
+        self._audio_indicator_timer.stop()
+        self._pending_audio_indicator = None
         for item in list(self.scene().items()):
             if isinstance(item, ClipPreviewChip):
                 self.scene().removeItem(item)
@@ -2862,10 +3443,12 @@ class TimelineView(QGraphicsView):
             if not isinstance(item, ClipPreviewChip)}
         self._live_segment_media_id = media.media_id
         self._live_segment_cuts = None
+        self._live_segment_excluded = None
         self._live_segment_removed = None
         self._live_segment_load_thumbnails = False
 
-    def show_live_segments(self, media, cuts, removed, load_thumbnails=True):
+    def show_live_segments(self, media, cuts, removed, excluded=None,
+                           load_thumbnails=True):
         """Render the complete transient cut timeline without committing it."""
         if media is not self.media:
             return
@@ -2882,7 +3465,7 @@ class TimelineView(QGraphicsView):
         try:
             media.cuts = list(cuts)
             media.removed_segments = list(removed)
-            media.excluded_segments = []
+            media.excluded_segments = list(excluded or [])
             # Progressive layouts draw precise colored segments without doing
             # repeated thumbnail I/O.  The finalized layout uses the same
             # full-quality thumbnails as normal mode.
@@ -2893,6 +3476,7 @@ class TimelineView(QGraphicsView):
              media.excluded_segments, media.analyzed) = saved
         self._live_segment_media_id = media.media_id
         self._live_segment_cuts = list(cuts)
+        self._live_segment_excluded = list(excluded or [])
         self._live_segment_removed = list(removed)
         self._live_segment_load_thumbnails = bool(load_thumbnails)
 
@@ -3060,6 +3644,17 @@ class TimelineView(QGraphicsView):
     def frame_for_x(self, x):
         return self.media.frame_for_seconds(self.seconds_for_x(x))
 
+    def audio_db_for_seconds(self, seconds):
+        """Return the analyzed dBFS window at a source-timeline position."""
+        media = self.media
+        if (not media or media.mode != "audio" or
+                not media.audio_levels or media.audio_window_seconds <= 0):
+            return None
+        index = int(max(0.0, float(seconds)) /
+                    float(media.audio_window_seconds))
+        index = max(0, min(index, len(media.audio_levels) - 1))
+        return float(media.audio_levels[index])
+
     def bounds_for(self, event):
         cuts = sorted(self.media.cuts, key=lambda cut: (cut.frame, cut.event_id))
         index = next((position for position, cut in enumerate(cuts)
@@ -3114,6 +3709,36 @@ class TimelineView(QGraphicsView):
         if not self._indicator_items:
             return
         playhead_x = float(playhead_x)
+        if self.media and self.media.mode == "audio":
+            target = None
+            index = bisect_right(self._indicator_lefts, playhead_x)
+            for position in range(index - 1, -1, -1):
+                left, right, item = self._indicator_items[position]
+                if (isinstance(item, ClipPreviewChip) and
+                        left <= playhead_x <= right):
+                    target = item
+                    break
+            if (target is not None and
+                    target in self._active_indicator_items and
+                    target.isVisible()):
+                self._pending_audio_indicator = None
+                self._audio_indicator_timer.stop()
+                return
+            if target is self._pending_audio_indicator:
+                return
+            self._audio_indicator_timer.stop()
+            self._pending_audio_indicator = target
+            for _left, _right, item in self._indicator_items:
+                if not isinstance(item, ClipPreviewChip):
+                    continue
+                item.hide()
+                item.set_playhead_active(False)
+            self._active_indicator_items = set()
+            if target is not None:
+                self._audio_indicator_timer.start()
+            return
+        self._audio_indicator_timer.stop()
+        self._pending_audio_indicator = None
         active = set()
         index = bisect_right(self._indicator_lefts, playhead_x)
         for position in range(index - 1, -1, -1):
@@ -3127,6 +3752,20 @@ class TimelineView(QGraphicsView):
         for item in active - self._active_indicator_items:
             item.set_playhead_active(True)
         self._active_indicator_items = active
+
+    def _show_pending_audio_indicator(self):
+        """Reveal an Audio chip only after the playhead target stabilizes."""
+        target = self._pending_audio_indicator
+        self._pending_audio_indicator = None
+        if (target is None or not self.media or self.media.mode != "audio" or
+                target.scene() is not self.scene()):
+            return
+        for _left, _right, item in self._indicator_items:
+            if isinstance(item, ClipPreviewChip):
+                visible = item is target
+                item.setVisible(visible)
+                item.set_playhead_active(visible)
+        self._active_indicator_items = {target}
 
     def _selection_changed(self):
         selected = self.scene().selectedItems()
@@ -3171,14 +3810,37 @@ class TimelineView(QGraphicsView):
                 text = (player_timecode(seconds, duration)
                         if self.show_milliseconds else
                         transport_timecode(seconds, duration))
+                source_seconds = self.seconds_for_x(x)
+                db_value = self.audio_db_for_seconds(source_seconds)
+                if not dragging_playhead and db_value is not None:
+                    self._show_audio_hover_dot(x, db_value)
+                elif self._audio_hover_dot is not None:
+                    self._audio_hover_dot.hide()
+                db_text = (
+                    f" · {db_value:.1f} dBFS"
+                    if db_value is not None else "")
                 if self.show_milliseconds:
                     main_text, millis_text = text[:-4], text[-4:]
                     self._hover_time_bubble.setText(
                         f"<span style='color:#e5e7eb'>{main_text}</span>"
-                        f"<span style='color:#7d8794'>{millis_text}</span>")
+                        f"<span style='color:#7d8794'>{millis_text}</span>"
+                        + (f"<span style='color:#9ca3af'> · </span>"
+                           f"<span style='color:#f8fafc'>{db_value:.1f}</span>"
+                           f"<span style='color:#9ca3af'> dBFS</span>"
+                           if db_value is not None else ""))
                 else:
-                    self._hover_time_bubble.setText(text)
-                text_width = self._hover_time_bubble.fontMetrics().horizontalAdvance(text)
+                    self._hover_time_bubble.setText(
+                        f"<span style='color:#e5e7eb'>{text}</span>"
+                        + (f"<span style='color:#9ca3af'> · </span>"
+                           f"<span style='color:#f8fafc'>{db_value:.1f}</span>"
+                           f"<span style='color:#9ca3af'> dBFS</span>"
+                           if db_value is not None else ""))
+                self._hover_time_bubble.setText(
+                    self._hover_time_bubble.text().replace(
+                        chr(0xC2) + chr(0xB7), chr(0xB7)))
+                display_text = text + db_text
+                text_width = self._hover_time_bubble.fontMetrics().horizontalAdvance(
+                    display_text)
                 self._hover_time_bubble.setFixedWidth(text_width + 18)
                 anchor_position = event.position().toPoint()
                 if dragging_playhead:
@@ -3194,10 +3856,36 @@ class TimelineView(QGraphicsView):
         else:
             self._hide_hover_time()
 
+    def _show_audio_hover_dot(self, x, dbfs):
+        """Place the audio-only cursor marker on the rendered waveform."""
+        segment = next((
+            item for item in self.scene().items(QPointF(float(x), 60.0))
+            if isinstance(item, SceneSegmentItem) and item.waveform
+        ), None)
+        if segment is None:
+            if self._audio_hover_dot is not None:
+                self._audio_hover_dot.hide()
+            return
+        graph = segment.rect().adjusted(2, 9, -2, -5)
+        y = graph.bottom() - self._audio_visual_level(dbfs) * graph.height()
+        if self._audio_hover_dot is None:
+            radius = 2.6
+            self._audio_hover_dot = self.scene().addEllipse(
+                -radius, -radius, radius * 2, radius * 2,
+                QPen(QColor(31, 41, 55, 220), 1),
+                QBrush(QColor("#f8fafc")))
+            self._audio_hover_dot.setZValue(36)
+            self._audio_hover_dot.setAcceptedMouseButtons(
+                Qt.MouseButton.NoButton)
+        self._audio_hover_dot.setPos(float(x), y)
+        self._audio_hover_dot.show()
+
     def _hide_hover_time(self):
         self._hover_time_bubble.hide()
         if self._hover_guide is not None:
             self._hover_guide.hide()
+        if self._audio_hover_dot is not None:
+            self._audio_hover_dot.hide()
 
     def leaveEvent(self, event):
         self._hide_hover_time()
@@ -3210,7 +3898,7 @@ class TimelineView(QGraphicsView):
     def _timeline_item_at(self, position):
         """Return the real timeline item below visual-only hover overlays."""
         items = [item for item in self.items(position)
-                 if item is not self._hover_guide]
+                 if item not in (self._hover_guide, self._audio_hover_dot)]
         interactive_types = (
             CutHandle, PlayheadItem, FaceChip, ClipPreviewChip, SceneSegmentItem)
         return next((item for item in items
@@ -3399,17 +4087,56 @@ class TimelineView(QGraphicsView):
             return
         viewport_x = (self.viewport().width() / 2 if viewport_x is None
                       else float(viewport_x))
-        scene_x = self.mapToScene(QPoint(round(viewport_x), 0)).x()
-        anchor_seconds = self.seconds_for_x(scene_x)
+        # The horizontal scrollbar is the canonical timeline origin.  Using
+        # mapToScene here can briefly retain QGraphicsView's previous scene
+        # alignment while its extent is changing, losing the accumulated
+        # scroll offset on consecutive zoom ticks.
+        scene_x = float(self.horizontalScrollBar().value()) + viewport_x
+        old_content_width = max(1.0, float(self.content_width))
+        anchor_ratio = max(0.0, min(1.0, scene_x / old_content_width))
         previous = self.pixels_per_second
         self.pixels_per_second = max(
             self.minimum_pixels_per_second(),
             min(500.0, previous * float(factor)))
         if abs(self.pixels_per_second - previous) < 1e-9:
             return
-        self.rebuild()
-        anchor_x = self.x_for_seconds(anchor_seconds)
-        self.horizontalScrollBar().setValue(round(anchor_x - viewport_x))
+        # Rebuild must know where the viewport will land after zooming.  If it
+        # samples the old viewport and the scrollbar is moved afterwards, a
+        # large zoom jump can leave the final area without waveform geometry.
+        # This is especially visible on long media as a gradient-only strip.
+        new_content_width = max(
+            self.viewport().width() - 20,
+            self._display_duration * self.pixels_per_second)
+        anchor_x = anchor_ratio * new_content_width
+        target_scroll = max(0.0, anchor_x - viewport_x)
+        target_scroll = min(
+            target_scroll,
+            max(0.0, new_content_width + TIMELINE_INDICATOR_WIDTH -
+                self.viewport().width()))
+        self._zoom_target_visible_rect = QRectF(
+            target_scroll, 0.0, float(self.viewport().width()),
+            max(1.0, float(self.scene().sceneRect().height())))
+        self._suppress_viewport_rebuild = True
+        try:
+            self.rebuild()
+            # QGraphicsScene announces its new extent asynchronously.  Make
+            # the view adopt it now so the scrollbar range is current before
+            # assigning the anchored position below.
+            self.setSceneRect(self.scene().sceneRect())
+            scrollbar = self.horizontalScrollBar()
+            # QGraphicsView itself consumes valueChanged to update its
+            # viewport transform.  Suppress only our optional rebuild above,
+            # never the scrollbar signal itself.
+            scrollbar.setValue(round(target_scroll))
+        finally:
+            self._suppress_viewport_rebuild = False
+            self._zoom_target_visible_rect = None
+        # Moving the view after replacing all scene items can leave the
+        # rasterized viewport showing the pre-scroll paint until another edit
+        # invalidates it.  A paint-only refresh is cheap and makes the newly
+        # sampled waveform visible immediately.
+        self.scene().invalidate()
+        self.viewport().update()
 
 
 class ScenespyApp(QMainWindow):
@@ -3422,6 +4149,7 @@ class ScenespyApp(QMainWindow):
         self.current_media: MediaItem | None = None
         self.selected_cut = None
         self.selected_segment = None
+        self._audio_selection_focus_seconds = None
         self.task = None
         self.batch_mode = False
         self.batch_active = False
@@ -3448,6 +4176,7 @@ class ScenespyApp(QMainWindow):
         self._shutdown_started = False
         self._pending_proxy_path = None
         self._pending_proxy_restore = None
+        self._player_audio_track_ready = False
         self._edit_preview_active = False
         self._edit_preview_frame = None
         self._edit_preview_media_id = None
@@ -3457,6 +4186,11 @@ class ScenespyApp(QMainWindow):
         self._redo_stacks = {}
         self._pending_timeline_edit = None
         self._play_after_edit_sync = False
+        self._last_video_frame_seconds = None
+        self._last_playback_toggle_at = 0.0
+        self._rapid_playback_toggle_until = 0.0
+        self._live_transport_seconds = None
+        self._live_transport_media_id = None
         self._update_check_task = None
         self._update_download_task = None
         self._update_prompted_version = None
@@ -3477,6 +4211,10 @@ class ScenespyApp(QMainWindow):
         self._interactive_seek_timer.timeout.connect(
             self._interactive_seek_timeout)
         self._build_ui()
+        self._space_playhead_timer = QTimer(self)
+        self._space_playhead_timer.setInterval(16)
+        self._space_playhead_timer.timeout.connect(
+            self._sync_space_playhead)
         # QMediaPlayer.positionChanged may be coarser than a face's short
         # visibility window.  Poll only while playing; lookup remains O(1).
         self._face_overlay_timer = QTimer(self)
@@ -3490,6 +4228,8 @@ class ScenespyApp(QMainWindow):
         QApplication.instance().installEventFilter(self)
         self._apply_theme()
         self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.sensitivity.currentIndexChanged.connect(
+            self._sensitivity_changed)
         self._mode_changed()
         self._update_transport_access()
         if getattr(sys, "frozen", False):
@@ -3497,6 +4237,9 @@ class ScenespyApp(QMainWindow):
 
     def eventFilter(self, watched, event):
         """Provide Premiere-style unmodified arrow-key frame stepping."""
+        if (event.type() == QEvent.Type.ApplicationDeactivate and
+                hasattr(self, "_space_playhead_timer")):
+            self._space_playhead_timer.stop()
         if (hasattr(self, "video_backdrop") and
                 watched in (self.video_backdrop, self.viewer_panel,
                             self.main_splitter, self.menuBar()) and
@@ -3544,18 +4287,106 @@ class ScenespyApp(QMainWindow):
               watched is self.volume_button and
               event.type() == QEvent.Type.MouseButtonPress):
             self._volume_hover_timer.stop()
+        if (event.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and
+                event.key() == Qt.Key.Key_Space and
+                event.modifiers() == Qt.KeyboardModifier.NoModifier and
+                self.current_media and
+                not self._current_media_is_processing()):
+            focus = QApplication.focusWidget()
+            if not isinstance(
+                    focus, (QLineEdit, QSpinBox, QDoubleSpinBox,
+                            QComboBox, QMenu)):
+                if event.type() == QEvent.Type.KeyPress:
+                    if not self._space_playhead_timer.isActive():
+                        self._live_transport_seconds = None
+                        self._live_transport_media_id = (
+                            self.current_media.media_id)
+                    self._sync_space_playhead()
+                    if not self._space_playhead_timer.isActive():
+                        self._space_playhead_timer.start()
+                elif not event.isAutoRepeat():
+                    self._space_playhead_timer.stop()
+                    self._sync_space_playhead()
         if (event.type() == QEvent.Type.KeyPress and
                 event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right) and
                 event.modifiers() == Qt.KeyboardModifier.NoModifier and
                 self.current_media and
                 not self._current_media_is_processing()):
             focus = QApplication.focusWidget()
-            if not isinstance(focus, (QLineEdit, QSpinBox, QComboBox, QMenu)):
+            if not isinstance(
+                    focus, (QLineEdit, QSpinBox, QDoubleSpinBox,
+                            QComboBox, QMenu)):
                 self.step_video_frame(
                     -1 if event.key() == Qt.Key.Key_Left else 1)
                 event.accept()
                 return True
         return super().eventFilter(watched, event)
+
+    def _sync_space_playhead(self):
+        """Track rapid Space play/pause without waiting for backend signals."""
+        media = self.current_media
+        if (not media or self._current_media_is_processing() or
+                self._processing_preview_selected()):
+            self._space_playhead_timer.stop()
+            return
+        seconds = max(
+            0.0, min(float(media.duration), self.player.position() / 1000.0))
+        self._sync_live_transport_position(seconds)
+
+    def _sync_live_transport_position(self, source_seconds):
+        """Update the lightweight transport visuals without backend latency."""
+        media = self.current_media
+        if not media:
+            return
+        source_seconds = max(
+            0.0, min(float(media.duration), float(source_seconds)))
+        tracking_burst = (
+            (hasattr(self, "_space_playhead_timer") and
+             self._space_playhead_timer.isActive()) or
+            time.monotonic() <= self._rapid_playback_toggle_until)
+        if tracking_burst:
+            if self._live_transport_media_id != media.media_id:
+                self._live_transport_media_id = media.media_id
+                self._live_transport_seconds = None
+            if self._live_transport_seconds is not None:
+                source_seconds = max(
+                    float(self._live_transport_seconds), source_seconds)
+            self._live_transport_seconds = source_seconds
+        timeline_seconds = self._source_to_timeline_seconds(source_seconds)
+        timeline_duration = self._timeline_duration()
+        self.timeline.set_position(source_seconds)
+        if not self.seek.isSliderDown():
+            self.seek.setValue(round(timeline_seconds * 1000))
+        if not self.clock.hasFocus():
+            self.clock.setText(self._player_timecode(
+                timeline_seconds, timeline_duration))
+
+    def _sync_space_playhead_frame(self, frame):
+        """Follow the exact video frame displayed during rapid Space toggles."""
+        if not self.current_media:
+            return
+        timestamp = int(frame.startTime())
+        if timestamp < 0:
+            return
+        seconds = max(0.0, min(
+            float(self.current_media.duration), timestamp / 1_000_000.0))
+        self._last_video_frame_seconds = seconds
+        timer_active = (
+            hasattr(self, "_space_playhead_timer") and
+            self._space_playhead_timer.isActive())
+        if (timer_active or
+                time.monotonic() <= self._rapid_playback_toggle_until):
+            self._sync_live_transport_position(seconds)
+
+    def _sync_displayed_frame_playhead(self):
+        """Synchronize to the last frame without relying on key events."""
+        if not self.current_media:
+            return
+        seconds = self._last_video_frame_seconds
+        if seconds is None:
+            seconds = self.player.position() / 1000.0
+        seconds = max(0.0, min(float(self.current_media.duration), seconds))
+        self._sync_live_transport_position(seconds)
 
     def _show_volume_menu(self):
         if self.volume_menu.isVisible():
@@ -3596,10 +4427,15 @@ class ScenespyApp(QMainWindow):
         self.video.hide()
         self.player.setVideoOutput(
             self.video.videoSink() if self._software_video_output else self.video)
+        # Frame timestamps remain precise when rapid Space auto-repeat delays
+        # or coalesces QMediaPlayer.positionChanged notifications.
+        self.video.videoSink().videoFrameChanged.connect(
+            self._sync_space_playhead_frame)
         self.player.positionChanged.connect(self._position_changed)
         self.player.durationChanged.connect(self._duration_changed)
         self.player.playbackStateChanged.connect(self._update_play_button)
         self.player.mediaStatusChanged.connect(self._media_status_changed)
+        self.player.tracksChanged.connect(self._sync_player_audio_track)
 
     def _build_ui(self):
         root = QSplitter(Qt.Orientation.Horizontal)
@@ -3824,6 +4660,7 @@ class ScenespyApp(QMainWindow):
         self.timeline.cutSelected.connect(self.show_cut)
         self.timeline.segmentActivated.connect(self.show_segment)
         self.timeline.segmentSelected.connect(self.show_segment)
+        self.timeline.segmentHovered.connect(self._show_segment_hover_status)
         self.timeline.segmentPreviewRequested.connect(self.play_segment)
         self.timeline.contentChanged.connect(self._timeline_content_changed)
         self.timeline.faceRemoveRequested.connect(self.remove_face_permanently)
@@ -3902,6 +4739,9 @@ class ScenespyApp(QMainWindow):
         self.selection_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.selection_preview.setFixedHeight(150)
         self.selection_preview.hide()
+        self.audio_selection_preview = AudioLevelPreview()
+        self.audio_selection_preview.setObjectName("audioSelectionPreview")
+        self.audio_selection_preview.hide()
         selection_actions = QHBoxLayout()
         selection_actions.setContentsMargins(1, 1, 1, 1)
         selection_actions.setSpacing(6)
@@ -3956,6 +4796,20 @@ class ScenespyApp(QMainWindow):
         self.face_saved_filter_button.setToolTip("Hide saved faces")
         self.face_saved_filter_button.toggled.connect(
             lambda visible: self._toggle_face_indicators("saved", visible))
+        self.audio_enabled_filter_button = QToolButton()
+        self.audio_enabled_filter_button.setCheckable(True)
+        self.audio_enabled_filter_button.setChecked(True)
+        self.audio_enabled_filter_button.setIcon(themed_icon("fa6s.eye"))
+        self.audio_enabled_filter_button.setToolTip("Hide enabled sequences")
+        self.audio_enabled_filter_button.toggled.connect(
+            lambda visible: self._toggle_audio_sequences("enabled", visible))
+        self.audio_disabled_filter_button = QToolButton()
+        self.audio_disabled_filter_button.setCheckable(True)
+        self.audio_disabled_filter_button.setChecked(True)
+        self.audio_disabled_filter_button.setIcon(themed_icon("fa6s.eye"))
+        self.audio_disabled_filter_button.setToolTip("Hide disabled sequences")
+        self.audio_disabled_filter_button.toggled.connect(
+            lambda visible: self._toggle_audio_sequences("disabled", visible))
         self.remove_button = QToolButton()
         self.remove_button.setIcon(themed_icon("fa6s.trash"))
         self.remove_button.setToolTip("Remove selected event")
@@ -4004,6 +4858,7 @@ class ScenespyApp(QMainWindow):
         selection_card_layout.addWidget(self.selection_detail)
         selection_card_layout.addWidget(self.selection_cut_time_row)
         selection_card_layout.addWidget(self.selection_preview)
+        selection_card_layout.addWidget(self.audio_selection_preview)
         selection_card_layout.addWidget(self.selection_result_actions)
         selection_card_layout.addWidget(self.preanalysis_actions)
         self.selection_result_actions.hide()
@@ -4048,6 +4903,33 @@ class ScenespyApp(QMainWindow):
             row.addStretch(1)
             face_metrics_layout.addLayout(row)
         self.face_metrics.hide()
+        self.audio_metrics = QWidget()
+        self.audio_metrics.setObjectName("faceMetrics")
+        audio_metrics_layout = QVBoxLayout(self.audio_metrics)
+        audio_metrics_layout.setContentsMargins(0, 0, 0, 0)
+        audio_metrics_layout.setSpacing(3)
+        self.audio_enabled_metric = QLabel(objectName="muted")
+        self.audio_disabled_metric = QLabel(objectName="muted")
+        for label, button in (
+                (self.audio_enabled_metric, self.audio_enabled_filter_button),
+                (self.audio_disabled_metric, self.audio_disabled_filter_button)):
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(label.fontMetrics().horizontalAdvance(" "))
+            row.addWidget(label)
+            button.setObjectName("faceMetricAction")
+            button.setFixedSize(20, 20)
+            button.setIconSize(QSize(10, 10))
+            row.addWidget(button)
+            row.addStretch(1)
+            audio_metrics_layout.addLayout(row)
+        self.audio_metrics.hide()
+        self._pending_audio_filter_media_id = None
+        self._audio_filter_timer = QTimer(self)
+        self._audio_filter_timer.setSingleShot(True)
+        self._audio_filter_timer.setInterval(70)
+        self._audio_filter_timer.timeout.connect(
+            self._apply_audio_sequence_filters)
         self.progress_label = QLabel("Ready", objectName="muted")
         self.progress_label.setAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -4078,6 +4960,7 @@ class ScenespyApp(QMainWindow):
         layout.addWidget(self.queue_metrics)
         layout.addWidget(self.progress_metrics)
         layout.addWidget(self.face_metrics)
+        layout.addWidget(self.audio_metrics)
         layout.addLayout(progress_status_row)
         layout.addWidget(self.progress)
         layout.addWidget(self.action_button)
@@ -4157,6 +5040,7 @@ class ScenespyApp(QMainWindow):
         self.mode.setObjectName("analysisField")
         self.mode.setProperty("protectLeftBorder", True)
         self.mode.addItem("Scene Detection", "scene")
+        self.mode.addItem("Audio Detection", "audio")
         self.mode.addItem("Every Seconds", "interval")
         self.mode.addItem("Detect Faces", "faces")
         for index in range(self.mode.count()):
@@ -4166,20 +5050,36 @@ class ScenespyApp(QMainWindow):
         self.sensitivity = FramedComboBox()
         self.sensitivity.setObjectName("analysisField")
         self.sensitivity.setProperty("protectLeftBorder", True)
-        self.sensitivity.addItems(PROFILES.keys())
+        for profile in PROFILES:
+            self.sensitivity.addItem(profile, profile)
         self.sensitivity.setCurrentText("Normal")
         self.interval = IntervalSpinBox()
         self.interval.setObjectName("analysisField")
         self.interval.setRange(1, 18000)
         self.interval.setValue(10)
         self.interval.setKeyboardTracking(False)
+        self.audio_threshold = QDoubleSpinBox()
+        self.audio_threshold.setObjectName("analysisField")
+        self.audio_threshold.setRange(-96.0, 0.0)
+        self.audio_threshold.setDecimals(1)
+        self.audio_threshold.setSingleStep(1.0)
+        self.audio_threshold.setValue(-30.0)
+        self.audio_threshold.setLocale(QLocale(
+            QLocale.Language.English, QLocale.Country.UnitedStates))
+        self.audio_threshold.setSuffix(" dBFS")
+        self.audio_threshold.setMinimumWidth(self.interval.sizeHint().width())
+        self.audio_threshold.setKeyboardTracking(False)
+        self.audio_threshold.valueChanged.connect(
+            self._update_custom_sensitivity_label)
         self.accel = FramedComboBox()
         self.accel.setObjectName("analysisField")
         self.accel.setProperty("protectLeftBorder", True)
         for value in ACCEL_OPTIONS:
             if value in self.available_accel: self.accel.addItem(value.upper(), value)
         return (("Mode", self.mode), ("Sensitivity", self.sensitivity),
-                ("Interval", self.interval), ("Acceleration", self.accel))
+                ("Interval", self.interval),
+                ("Threshold", self.audio_threshold),
+                ("Acceleration", self.accel))
 
     def _build_actions(self):
         configure_menu_bar(self.menuBar())
@@ -4397,21 +5297,22 @@ class ScenespyApp(QMainWindow):
         QScrollArea#analysisScroll QScrollBar::add-line:vertical,
         QScrollArea#analysisScroll QScrollBar::sub-line:vertical {{ background:transparent; border:0; height:0; }}
         QScrollArea#analysisScroll::corner {{ background:#292b2f; border:0; }}
-        QComboBox, QSpinBox {{ min-height:20px; background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #292c31, stop:1 #202226); color:#e5e7eb; border:1px solid #4a4e55; border-radius:7px; padding:6px 9px; selection-background-color:{ACCENT}; }}
-        QComboBox#analysisField, QSpinBox#analysisField {{ margin-left:1px; }}
-        QComboBox:hover, QSpinBox:hover {{ border-color:#69717c; background:#2d3136; }}
-        QComboBox:focus, QSpinBox:focus {{ border-color:#ffffff; }}
-        QComboBox:disabled, QSpinBox:disabled {{ color:#5d626a; border-color:#34373c; background:#292b2f; }}
+        QComboBox, QSpinBox, QDoubleSpinBox {{ min-height:20px; background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #292c31, stop:1 #202226); color:#e5e7eb; border:1px solid #4a4e55; border-radius:7px; padding:6px 9px; selection-background-color:{ACCENT}; }}
+        QComboBox#analysisField, QSpinBox#analysisField, QDoubleSpinBox#analysisField {{ margin-left:1px; }}
+        QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{ border-color:#69717c; background:#2d3136; }}
+        QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border-color:#ffffff; }}
+        QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{ color:#5d626a; border-color:#34373c; background:#292b2f; }}
         QComboBox::drop-down {{ width:25px; border:0; border-left:1px solid #444950; }}
         QComboBox QAbstractItemView {{ background:#25282c; color:#e5e7eb; border:1px solid #555a62; selection-background-color:#286da9; padding:3px; outline:0; }}
-        QSpinBox {{ padding-right:26px; }}
-        QSpinBox::up-button {{ subcontrol-origin:border; subcontrol-position:top right; width:24px; background:transparent; border:0; }}
-        QSpinBox::down-button {{ subcontrol-origin:border; subcontrol-position:bottom right; width:24px; background:transparent; border:0; }}
-        QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background:transparent; border:0; }}
-        QSpinBox::up-arrow {{ image:url("{spin_up}"); width:8px; height:5px; }}
-        QSpinBox::down-arrow {{ image:url("{spin_down}"); width:8px; height:5px; }}
-        QSpinBox::up-arrow:disabled {{ image:url("{spin_up_disabled}"); }}
-        QSpinBox::down-arrow:disabled {{ image:url("{spin_down_disabled}"); }}
+        QComboBox QAbstractItemView::item:disabled {{ color:#50545b; selection-color:#50545b; }}
+        QSpinBox, QDoubleSpinBox {{ padding-right:26px; }}
+        QSpinBox::up-button, QDoubleSpinBox::up-button {{ subcontrol-origin:border; subcontrol-position:top right; width:24px; background:transparent; border:0; }}
+        QSpinBox::down-button, QDoubleSpinBox::down-button {{ subcontrol-origin:border; subcontrol-position:bottom right; width:24px; background:transparent; border:0; }}
+        QSpinBox::up-button:hover, QSpinBox::down-button:hover, QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{ background:transparent; border:0; }}
+        QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ image:url("{spin_up}"); width:8px; height:5px; }}
+        QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ image:url("{spin_down}"); width:8px; height:5px; }}
+        QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled {{ image:url("{spin_up_disabled}"); }}
+        QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled {{ image:url("{spin_down_disabled}"); }}
         QSpinBox QLabel#intervalMinutesHint {{ color:#9ca3af; background:transparent; border:0; padding:0; }}
         QLabel#intervalMinutesHint:disabled {{ color:#565b63; }}
         QPushButton {{ min-height:20px; color:#dbe1e8; background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #464a50, stop:1 #303339); border:1px solid #555a62; border-radius:8px; padding:7px 12px; font-weight:700; }}
@@ -4439,6 +5340,18 @@ class ScenespyApp(QMainWindow):
         QCheckBox#batchSwitch::indicator {{ width:28px; height:14px; border-radius:7px; border:1px solid #555a62; background:qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #aeb5bf, stop:0.39 #aeb5bf, stop:0.40 #24272b, stop:1 #24272b); }}
         QCheckBox#batchSwitch::indicator:checked {{ border-color:#ffffff; background:qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #214f7b, stop:0.60 #214f7b, stop:0.61 #dbe7f2, stop:1 #dbe7f2); image:none; }}
         QCheckBox#batchSwitch::indicator:disabled {{ border-color:#34373c; background:#292b2f; }}
+        QRadioButton {{ color:#dbe1e8; spacing:9px; padding:7px 5px; }}
+        QRadioButton:hover {{ color:white; background:#30343a; border-radius:6px; }}
+        QRadioButton::indicator {{ width:15px; height:15px; border-radius:8px; border:1px solid #69717c; background:#202226; }}
+        QRadioButton::indicator:checked {{
+            border:1px solid #70b3ed;
+            border-radius:8px;
+            background:qradialgradient(
+                cx:0.5, cy:0.5, radius:0.5,
+                fx:0.5, fy:0.5,
+                stop:0 #4295dd, stop:0.38 #4295dd,
+                stop:0.44 #202226, stop:1 #202226);
+        }}
         QToolButton#mediaListMenu {{ background:transparent; border:0; border-radius:5px; padding:0; }}
         QToolButton#mediaListMenu:hover {{ background:#41454b; }}
         QToolButton#mediaListMenu:pressed {{ background:#25282c; }}
@@ -4459,7 +5372,7 @@ class ScenespyApp(QMainWindow):
         QPushButton#warning:disabled,
         QPushButton#danger:disabled,
         QPushButton#success:disabled {{ color:#555a62; background:#202226; border-color:#30343a; }}
-        QComboBox:disabled, QSpinBox:disabled {{ color:#5d626a; background:#222428; border-color:#34373c; }}
+        QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{ color:#5d626a; background:#222428; border-color:#34373c; }}
         QComboBox:disabled::drop-down {{ border-left-color:#34373c; }}
         QCheckBox:disabled {{ color:#5d626a; background:#222428; border-color:#34373c; }}
         QCheckBox:disabled::indicator {{ border-color:#34373c; background:#292b2f; }}
@@ -4666,8 +5579,10 @@ class ScenespyApp(QMainWindow):
             return
         count = len(self.project.media)
         confirmation = QMessageBox(self)
+        remove_icon = qta.icon(
+            "fa6s.trash", color="#d25a65", scale_factor=.92)
+        confirmation.setIconPixmap(remove_icon.pixmap(QSize(38, 38)))
         confirmation.setWindowTitle("Remove all videos")
-        confirmation.setIcon(QMessageBox.Icon.Question)
         confirmation.setText(
             f"Remove all {count} videos from the list?\n\n"
             "The original files will not be deleted.")
@@ -4797,11 +5712,34 @@ class ScenespyApp(QMainWindow):
             self._refresh_action_button()
             return
         self.batch_mode = bool(enabled)
+        self._set_audio_mode_queue_enabled(not self.batch_mode)
         self._refresh_queue_mode_label()
         self._refresh_action_button()
         self.statusBar().showMessage(
             "Automatic queue enabled · processing remains sequential" if enabled
             else "Automatic queue disabled", 4000)
+
+    def _set_audio_mode_queue_enabled(self, enabled):
+        """Audio Detection is intentionally unavailable to automatic queues."""
+        audio_index = self.mode.findData("audio")
+        if audio_index < 0:
+            return
+        item = self.mode.model().item(audio_index)
+        if item is not None:
+            item.setEnabled(bool(enabled))
+        # Native popup delegates do not consistently honor the QSS
+        # ``item:disabled`` selector (notably on Windows).  Store the colors
+        # on the model item as well so the locked state remains unmistakable
+        # on every platform/theme.
+        self.mode.setItemData(
+            audio_index, None if enabled else QColor("#50545b"),
+            Qt.ItemDataRole.ForegroundRole)
+        self.mode.setItemData(
+            audio_index, None, Qt.ItemDataRole.BackgroundRole)
+        if not enabled and self.mode.currentData() == "audio":
+            scene_index = self.mode.findData("scene")
+            if scene_index >= 0:
+                self.mode.setCurrentIndex(scene_index)
 
     def _refresh_queue_mode_label(self):
         label = getattr(self, "analysis_field_labels", {}).get("Mode")
@@ -4834,26 +5772,48 @@ class ScenespyApp(QMainWindow):
 
     def _mode_changed(self):
         mode = self.mode.currentData()
+        if self.batch_mode and mode == "audio":
+            self._set_audio_mode_queue_enabled(False)
+            self.statusBar().showMessage(
+                "Audio Detection is unavailable for automatic queues", 5000)
+            return
         self.mode.setToolTip(MODE_TOOLTIPS.get(mode, ""))
         show_interval = mode == "interval"
         self.interval.setVisible(show_interval)
         self.analysis_field_labels["Interval"].setVisible(show_interval)
         self.interval.setEnabled(show_interval)
         self.sensitivity.setEnabled(mode != "interval")
-        auto_index = self.sensitivity.findText("Auto")
+        auto_index = self.sensitivity.findData("Auto")
+        custom_index = self.sensitivity.findData("Custom")
         if mode == "faces":
-            if self.sensitivity.currentText() == "Auto":
+            if self._selected_sensitivity() in {"Auto", "Custom"}:
                 self.sensitivity.setCurrentText("Normal")
             if auto_index >= 0:
                 self.sensitivity.removeItem(auto_index)
         elif auto_index < 0:
-            self.sensitivity.addItem("Auto")
+            self.sensitivity.addItem("Auto", "Auto")
+        custom_index = self.sensitivity.findData("Custom")
+        if mode == "audio":
+            if custom_index < 0:
+                self.sensitivity.addItem("Custom", "Custom")
+            self._update_custom_sensitivity_label()
+        elif custom_index >= 0:
+            if self._selected_sensitivity() == "Custom":
+                normal_index = self.sensitivity.findData("Normal")
+                self.sensitivity.setCurrentIndex(normal_index)
+            custom_index = self.sensitivity.findData("Custom")
+            if custom_index >= 0:
+                self.sensitivity.removeItem(custom_index)
+        self._update_sensitivity_tooltips()
+        self._sync_custom_threshold_visibility()
         self._sync_acceleration_options(mode)
         if self.current_media and self.current_media.mode != mode:
             self.current_media.mode = mode
             self.current_media.analyzed = False
             self.current_media.exported = False
             self.current_media.faces.clear()
+            self.current_media.audio_levels.clear()
+            self.current_media.audio_stats.clear()
             self.selected_cut = None
             self.timeline.set_media(self.current_media)
             self.show_cut(None)
@@ -4861,8 +5821,97 @@ class ScenespyApp(QMainWindow):
         self._set_selection_available(bool(
             self.current_media and self.current_media.analyzed))
         self._refresh_media_metrics()
+        self._update_sensitivity_tooltips()
         self._refresh_action_button()
         self._update_analysis_controls_access()
+
+    def _selected_sensitivity(self):
+        return (self.sensitivity.currentData() or
+                self.sensitivity.currentText().split(" ·", 1)[0])
+
+    def _update_custom_sensitivity_label(self, _value=None):
+        if not hasattr(self, "sensitivity") or not hasattr(self, "audio_threshold"):
+            return
+        index = self.sensitivity.findData("Custom")
+        if index < 0:
+            return
+        value = self.audio_threshold.value()
+        text = f"Custom · {value:g} dBFS"
+        text = text.replace(chr(0xC2) + chr(0xB7), chr(0xB7))
+        self.sensitivity.setItemText(index, "Custom")
+        self._sync_custom_sensitivity_summary()
+        self._update_sensitivity_tooltips()
+
+    def _sync_custom_sensitivity_summary(self):
+        if not hasattr(self, "sensitivity"):
+            return
+        show_value = bool(
+            self.mode.currentData() == "audio" and
+            self._selected_sensitivity() == "Custom" and
+            (self._current_media_is_processing() or
+             (self.current_media and self.current_media.analyzed)))
+        suffix = (f"· {self.audio_threshold.value():g} dBFS"
+                  if show_value else "")
+        self.sensitivity.set_muted_suffix(suffix)
+
+    def _update_sensitivity_tooltips(self):
+        if not hasattr(self, "sensitivity"):
+            return
+        mode = self.mode.currentData()
+        descriptions_by_mode = {
+            "scene": {
+                "Low": "Fewer, stronger scene changes.",
+                "Normal": "Balanced scene detection.",
+                "High": "Detects subtler scene changes.",
+                "Auto": "Adapts detection to this video.",
+            },
+            "audio": {
+                "Low": "Fewer, stronger audio regions.",
+                "Normal": "Balanced audio detection.",
+                "High": "More sensitive to quiet audio.",
+                "Auto": "Adapts the threshold to this audio.",
+                "Custom": "Uses the selected fixed threshold.",
+            },
+            "faces": {
+                "Low": "Stricter face selection.",
+                "Normal": "Balanced face selection.",
+                "High": "More permissive face selection.",
+            },
+            "interval": {},
+        }
+        descriptions = descriptions_by_mode.get(mode, {})
+        media = self.current_media
+        used_threshold = ((media.audio_stats or {}).get("threshold_dbfs")
+                          if media and media.mode == "audio" and media.analyzed
+                          else None)
+        for index in range(self.sensitivity.count()):
+            profile = self.sensitivity.itemData(index)
+            text = descriptions.get(profile, "")
+            if profile == "Custom" and mode == "audio":
+                text += f" {self.audio_threshold.value():g} dBFS."
+            elif (mode == "audio" and used_threshold is not None and media and
+                  media.sensitivity == profile):
+                text += f" Used: {float(used_threshold):.1f} dBFS."
+            self.sensitivity.setItemData(
+                index, text, Qt.ItemDataRole.ToolTipRole)
+
+    def _sensitivity_changed(self, _index=None):
+        self._sync_custom_threshold_visibility()
+
+    def _sync_custom_threshold_visibility(self):
+        if not hasattr(self, "audio_threshold"):
+            return
+        visible = bool(
+            self.mode.currentData() == "audio" and
+            self._selected_sensitivity() == "Custom" and
+            not self._current_media_is_processing() and
+            not (self.current_media and self.current_media.analyzed))
+        self.audio_threshold.setVisible(visible)
+        label = self.analysis_field_labels.get("Threshold")
+        if label is not None:
+            label.setVisible(visible)
+        self.audio_threshold.setEnabled(visible)
+        self._sync_custom_sensitivity_summary()
 
     def _update_analysis_controls_access(self):
         """Analysis settings become immutable once this media has results."""
@@ -4873,11 +5922,16 @@ class ScenespyApp(QMainWindow):
         self.mode.setEnabled(editable)
         self.sensitivity.setEnabled(editable and mode != "interval")
         self.interval.setEnabled(editable and mode == "interval")
+        self.audio_threshold.setEnabled(
+            editable and mode == "audio" and
+            self._selected_sensitivity() == "Custom")
         self.accel.setEnabled(editable)
-        for title in ("Mode", "Sensitivity", "Interval", "Acceleration"):
+        for title in ("Mode", "Sensitivity", "Interval", "Threshold",
+                      "Acceleration"):
             label = self.analysis_field_labels.get(title)
             if label is not None:
                 label.setEnabled(editable)
+        self._sync_custom_threshold_visibility()
 
     def _current_media_is_processing(self):
         return bool(
@@ -4905,7 +5959,59 @@ class ScenespyApp(QMainWindow):
     @staticmethod
     def _playback_proxy_path(media):
         return os.path.join(
-            USER_DATA_DIR, "cache", media.media_id, "playback_proxy_v2.mp4")
+            USER_DATA_DIR, "cache", media.media_id, "playback_proxy_v3.mp4")
+
+    def _sync_player_audio_track(self):
+        """Keep QMediaPlayer on the track selected for Audio Detection."""
+        media = self.current_media
+        if not media or getattr(media, "mode", "") != "audio":
+            self._player_audio_track_ready = True
+            return True
+        requested = max(0, int(getattr(media, "audio_stream_index", 0)))
+        tracks = list(self.player.audioTracks())
+        if not tracks:
+            self._player_audio_track_ready = False
+            self.player.setActiveAudioTrack(-1)
+            return False
+        if requested >= len(tracks):
+            self._player_audio_track_ready = False
+            self.player.setActiveAudioTrack(-1)
+            self.player.pause()
+            self.statusBar().showMessage(
+                "The selected audio track is unavailable for playback", 6000)
+            return False
+        self.player.setActiveAudioTrack(requested)
+        self._player_audio_track_ready = (
+            self.player.activeAudioTrack() == requested)
+        if not self._player_audio_track_ready:
+            self.player.setActiveAudioTrack(-1)
+            self.player.pause()
+            self.statusBar().showMessage(
+                "The player could not activate the selected audio track", 6000)
+        return self._player_audio_track_ready
+
+    def _play_player(self):
+        """Start playback only after the selected audio track is active."""
+        if not self._sync_player_audio_track():
+            self.statusBar().showMessage(
+                "Waiting for the selected audio track to become available", 4000)
+            return False
+        self.player.play()
+        return True
+
+    def _set_player_source(self, path):
+        """Load a source muted at track level until its chosen track is ready."""
+        self._player_audio_track_ready = False
+        self._last_video_frame_seconds = None
+        self._live_transport_seconds = None
+        self._live_transport_media_id = None
+        self.player.setSource(QUrl.fromLocalFile(path))
+        if (self.current_media and
+                getattr(self.current_media, "mode", "") == "audio"):
+            # Track discovery is asynchronous.  Prevent the backend's default
+            # first track from leaking before tracksChanged selects the right
+            # one.
+            self.player.setActiveAudioTrack(-1)
 
     def _playback_source(self, media):
         proxy = self._playback_proxy_path(media)
@@ -5028,7 +6134,7 @@ class ScenespyApp(QMainWindow):
             return
         self._pending_proxy_path = None
         self._pending_proxy_restore = (media.media_id, self.player.position())
-        self.player.setSource(QUrl.fromLocalFile(path))
+        self._set_player_source(path)
 
     def _activate_pending_playback_proxy(self):
         pending = self._pending_proxy_path
@@ -5075,8 +6181,13 @@ class ScenespyApp(QMainWindow):
         if self.current_media.mode == "faces" and sensitivity == "Auto":
             sensitivity = "Normal"
             self.current_media.sensitivity = sensitivity
-        if self.sensitivity.findText(sensitivity) >= 0:
-            self.sensitivity.setCurrentText(sensitivity)
+        sensitivity_index = self.sensitivity.findData(sensitivity)
+        if sensitivity_index >= 0:
+            self.sensitivity.setCurrentIndex(sensitivity_index)
+        self.audio_threshold.setValue(float(getattr(
+            self.current_media, "audio_threshold_dbfs", -30.0)))
+        self._update_custom_sensitivity_label()
+        self._sync_custom_threshold_visibility()
         self.interval.setValue(max(1, int(getattr(
             self.current_media, "interval", 10))))
         acceleration = getattr(self.current_media, "acceleration", "cpu")
@@ -5103,11 +6214,23 @@ class ScenespyApp(QMainWindow):
         self.face_saved_filter_button.setToolTip(
             "Hide saved faces" if self.current_media.show_saved_faces else
             "Show saved faces")
+        for button, checked, noun in (
+                (self.audio_enabled_filter_button,
+                 self.current_media.show_enabled_audio, "enabled sequences"),
+                (self.audio_disabled_filter_button,
+                 self.current_media.show_disabled_audio, "disabled sequences")):
+            button.blockSignals(True)
+            button.setChecked(checked)
+            button.setIcon(themed_icon(
+                "fa6s.eye" if checked else "fa6s.eye-slash"))
+            button.setToolTip(
+                f"Hide {noun}" if checked else f"Show {noun}")
+            button.blockSignals(False)
         self.timeline.set_media(self.current_media)
         self._restore_live_results_for_current()
         self._set_selection_available(self.current_media.analyzed)
         playback_source = self._playback_source(self.current_media)
-        self.player.setSource(QUrl.fromLocalFile(playback_source))
+        self._set_player_source(playback_source)
         if playback_source == self.current_media.path:
             self._ensure_playback_proxy(self.current_media)
         if self._processing_preview_selected():
@@ -5226,8 +6349,18 @@ class ScenespyApp(QMainWindow):
                 self._flush_interactive_seek(round(
                     self.current_media.seconds_for_frame(target) * 1000))
                 return
+        now = time.monotonic()
+        if now - self._last_playback_toggle_at <= 0.9:
+            # QAction auto-repeat can consume the raw Space key events.  Keep
+            # following displayed frame timestamps for the complete burst.
+            self._rapid_playback_toggle_until = now + 0.9
+        else:
+            self._live_transport_seconds = None
+            self._live_transport_media_id = self.current_media.media_id
+        self._last_playback_toggle_at = now
+        self._sync_displayed_frame_playhead()
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState: self.player.pause()
-        else: self.player.play()
+        else: self._play_player()
 
     def _update_play_button(self, state):
         playing = state == QMediaPlayer.PlaybackState.PlayingState
@@ -5431,7 +6564,10 @@ class ScenespyApp(QMainWindow):
         if task and getattr(self, "processing_media", None) is media:
             live = task.live_segments.get(media.media_id)
             if live is not None:
-                cuts, live_removed, _finalized = live
+                if len(live) == 4:
+                    cuts, _live_excluded, live_removed, _finalized = live
+                else:
+                    cuts, live_removed, _finalized = live
                 if cuts is not None:
                     boundaries = [
                         0, *(cut.frame for cut in cuts), media.total_frames]
@@ -5441,8 +6577,14 @@ class ScenespyApp(QMainWindow):
                             zip(boundaries, boundaries[1:]), 1)
                         if index not in removed]
         removed = set(media.removed_segments)
-        return [segment for index, segment in enumerate(media.segments(), 1)
-                if index not in removed]
+        excluded = set(media.excluded_segments)
+        return [
+            segment for index, segment in enumerate(media.segments(), 1)
+            if index not in removed and not (
+                media.mode == "audio" and (
+                    (index in excluded and not media.show_disabled_audio) or
+                    (index not in excluded and not media.show_enabled_audio)))
+        ]
 
     def _timeline_duration(self, media=None):
         media = media or self.current_media
@@ -5514,15 +6656,41 @@ class ScenespyApp(QMainWindow):
                                       include_analysis_details=True):
         duration = end_seconds - start_seconds
         excluded = index in self.current_media.excluded_segments
+        status = (
+            "Not detected" if excluded else "Detected"
+        ) if self.current_media.mode == "audio" else (
+            "Excluded" if excluded else "Included")
         detail = (
             f"Start: {self._player_timecode(start_seconds, self.current_media.duration)}\n"
             f"End: {self._player_timecode(end_seconds, self.current_media.duration)}\n"
             f"Duration: {self._player_timecode(duration, self.current_media.duration)}")
+        if self.current_media.mode == "audio":
+            db_range = self._audio_db_range(start_seconds, end_seconds)
+            if db_range is not None:
+                minimum, maximum = db_range
+                detail += (
+                    f"\nMinimum: {minimum:.1f} dBFS"
+                    f"\nMaximum: {maximum:.1f} dBFS")
         if include_analysis_details:
             detail += (
-                f"\nStatus: {'Excluded' if excluded else 'Included'}\n"
+                f"\nStatus: {status}\n"
                 "Move the boundary markers to adjust this range.")
         self.selection_detail.setText(detail)
+
+    def _audio_db_range(self, start_seconds, end_seconds):
+        media = self.current_media
+        if (not media or media.mode != "audio" or
+                not media.audio_levels or media.audio_window_seconds <= 0):
+            return None
+        step = float(media.audio_window_seconds)
+        first = max(0, int(max(0.0, start_seconds) / step))
+        last = min(
+            len(media.audio_levels),
+            max(first + 1, int(math.ceil(max(start_seconds, end_seconds) / step))))
+        values = media.audio_levels[first:last]
+        if not values:
+            return None
+        return float(min(values)), float(max(values))
 
     def _configure_segment_actions(self, index):
         """Show the same frame/toggle controls before and after analysis."""
@@ -5720,7 +6888,9 @@ class ScenespyApp(QMainWindow):
     def delete_selected_timeline_item(self):
         """Permanently remove the selected timeline item, like its context menu."""
         focus = QApplication.focusWidget()
-        if isinstance(focus, (QLineEdit, QSpinBox, QComboBox)) and focus.hasFocus():
+        if isinstance(
+                focus, (QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox)
+        ) and focus.hasFocus():
             return
         if (not self.current_media or self._current_media_is_processing() or
                 self._manual_face_draft is not None):
@@ -5811,6 +6981,7 @@ class ScenespyApp(QMainWindow):
                 self.selection_detail.setText(
                     "Add a cut at the playhead or select a clip to disable it.")
                 self.preanalysis_disable_button.setEnabled(False)
+            self._sync_audio_selection_visualizer()
             self._sync_progress_metrics_visibility()
             return
         self._manual_face_draft = None
@@ -5831,7 +7002,46 @@ class ScenespyApp(QMainWindow):
         if not self._processing_preview_selected():
             self.viewer_stack.setCurrentWidget(self.video)
             self.video.show()
+        self._sync_audio_selection_visualizer()
         self._sync_progress_metrics_visibility()
+
+    def _sync_audio_selection_visualizer(self, seconds=None):
+        """Show the live dBFS graph only in Audio's unselected state."""
+        if not hasattr(self, "audio_selection_preview"):
+            return
+        has_segment = self.selected_segment is not None
+        has_other_selection = bool(
+            self.selected_cut is not None or
+            self._manual_face_draft is not None)
+        media = self.current_media
+        visible = bool(
+            media and media.mode == "audio" and media.audio_levels and
+            media.audio_window_seconds > 0 and not has_other_selection)
+        self.audio_selection_preview.setVisible(visible)
+        if not visible:
+            self.audio_selection_preview.set_media(None)
+            self.audio_selection_preview.set_view_range()
+            return
+        self.audio_selection_preview.set_media(media)
+        if has_segment:
+            focus = getattr(self, "_audio_selection_focus_seconds", None)
+            if focus is not None:
+                half_window = AudioLevelPreview.WINDOW_SECONDS / 2
+                self.audio_selection_preview.set_view_range(
+                    focus - half_window, focus + half_window)
+            else:
+                _index, start_seconds, end_seconds = self.selected_segment
+                self.audio_selection_preview.set_view_range(
+                    start_seconds, end_seconds)
+        else:
+            self._audio_selection_focus_seconds = None
+            self.audio_selection_preview.set_view_range()
+        if seconds is None:
+            seconds = self.player.position() / 1000
+        self.audio_selection_preview.set_position(seconds)
+        if not has_segment:
+            self.selection_title.setText("Audio levels")
+            self.selection_detail.setText("Select a clip for details.")
 
     def clear_selection(self):
         if self._manual_face_draft is not None:
@@ -5845,6 +7055,28 @@ class ScenespyApp(QMainWindow):
             self.show_cut(None)
         else:
             self._set_selection_available(False)
+
+    def _show_segment_hover_status(self, text):
+        """Temporarily reuse the existing lower-left status footer."""
+        text = str(text or "")
+        active = bool(getattr(self, "_segment_hover_status_active", False))
+        if text:
+            if not active:
+                self._segment_hover_previous_status = (
+                    self.statusBar().currentMessage())
+            self._segment_hover_status_active = True
+            self.statusBar().showMessage(text)
+            return
+        if not active:
+            return
+        previous = str(getattr(
+            self, "_segment_hover_previous_status", "") or "")
+        self._segment_hover_status_active = False
+        self._segment_hover_previous_status = ""
+        if previous:
+            self.statusBar().showMessage(previous)
+        else:
+            self.statusBar().clearMessage()
 
     def _toggle_face_indicators(self, category, visible):
         visible = bool(visible)
@@ -5877,6 +7109,65 @@ class ScenespyApp(QMainWindow):
                 self.current_media.frame_for_seconds(
                     self.player.position() / 1000))
 
+    def _toggle_audio_sequences(self, category, visible):
+        """Debounce Audio timeline filters without changing export state."""
+        media = self.current_media
+        if not media or media.mode != "audio":
+            return
+        visible = bool(visible)
+        if category == "enabled":
+            media.show_enabled_audio = visible
+            button = self.audio_enabled_filter_button
+            noun = "enabled sequences"
+        else:
+            media.show_disabled_audio = visible
+            button = self.audio_disabled_filter_button
+            noun = "disabled sequences"
+        button.setIcon(themed_icon(
+            "fa6s.eye" if visible else "fa6s.eye-slash"))
+        button.setToolTip(
+            f"Hide {noun}" if visible else f"Show {noun}")
+        self._pending_audio_filter_media_id = media.media_id
+        self._audio_filter_timer.start()
+
+    def _apply_audio_sequence_filters(self):
+        media = self.current_media
+        if (not media or media.mode != "audio" or
+                media.media_id != self._pending_audio_filter_media_id):
+            return
+        self._pending_audio_filter_media_id = None
+        if self.selected_segment is not None:
+            index = self.selected_segment[0]
+            disabled = index in set(media.excluded_segments)
+            if ((disabled and not media.show_disabled_audio) or
+                    (not disabled and not media.show_enabled_audio)):
+                self.clear_selection()
+
+        source_seconds = self.player.position() / 1000
+        source_frame = media.frame_for_seconds(source_seconds)
+        self.timeline.rebuild()
+        ranges = self._timeline_ranges(media)
+        inside = next((
+            (start, end) for start, end in ranges
+            if start <= source_frame < end), None)
+        if inside is None:
+            next_range = next((item for item in ranges
+                               if item[0] > source_frame), None)
+            target_range = next_range or (ranges[-1] if ranges else None)
+            if target_range is None:
+                self.player.pause()
+                target_seconds = 0.0
+            else:
+                target_frame = (target_range[0] if next_range else
+                                max(target_range[0], target_range[1] - 1))
+                target_seconds = media.seconds_for_frame(target_frame)
+            self.player.setPosition(round(target_seconds * 1000))
+            self.timeline.set_position(target_seconds)
+        else:
+            self.timeline.set_position(source_seconds)
+        self._refresh_transport_timeline()
+        self._sync_audio_selection_visualizer()
+
     def show_segment(self, start_seconds, end_seconds, index):
         if not self.current_media or end_seconds <= start_seconds:
             return
@@ -5888,6 +7179,7 @@ class ScenespyApp(QMainWindow):
         self._manual_face_draft = None
         self.selected_cut = None
         self.selected_segment = (int(index), float(start_seconds), float(end_seconds))
+        self._audio_selection_focus_seconds = None
         self._set_selection_available(True)
         self._sync_progress_metrics_visibility()
         self._set_face_navigation_state(None)
@@ -5908,7 +7200,12 @@ class ScenespyApp(QMainWindow):
         self.player.pause()
         self.selection_title.setText(f"Clip {index}")
         self._set_segment_selection_detail(start_seconds, end_seconds, index)
-        self._show_segment_thumbnail(start_seconds, end_seconds)
+        if self.current_media.mode == "audio":
+            self.selection_preview.clear_source()
+            self.selection_preview.hide()
+            self._sync_audio_selection_visualizer(start_seconds)
+        else:
+            self._show_segment_thumbnail(start_seconds, end_seconds)
         self.play_segment(start_seconds, end_seconds)
 
     def select_preanalysis_segment(self, start_seconds, end_seconds, index):
@@ -6042,7 +7339,7 @@ class ScenespyApp(QMainWindow):
             return
         if abs(self.player.position() - self.preview_start_ms) <= 150:
             self.preview_armed = True
-            self.player.play()
+            self._play_player()
             return
         self.player.setPosition(self.preview_start_ms)
         QTimer.singleShot(80, self._ensure_segment_preview_started)
@@ -6103,10 +7400,14 @@ class ScenespyApp(QMainWindow):
                 self._play_after_edit_sync = False
                 self._end_edit_preview()
                 if play_after_sync:
-                    QTimer.singleShot(0, self.player.play)
+                    QTimer.singleShot(0, self._play_player)
         source_seconds = (exact_edit_seconds if exact_edit_seconds is not None
                           else value / 1000)
-        if self.current_media and self.current_media.removed_segments:
+        if (self.current_media and (
+                self.current_media.removed_segments or
+                (self.current_media.mode == "audio" and (
+                    not self.current_media.show_enabled_audio or
+                    not self.current_media.show_disabled_audio)))):
             ranges = self._timeline_ranges()
             source_frame = self.current_media.frame_for_seconds(source_seconds)
             inside = any(start <= source_frame < end for start, end in ranges)
@@ -6129,11 +7430,23 @@ class ScenespyApp(QMainWindow):
                         return
                 else:
                     self.player.pause()
+        tracking_burst = (
+            self._space_playhead_timer.isActive() or
+            time.monotonic() <= self._rapid_playback_toggle_until)
+        if tracking_burst:
+            if self._live_transport_media_id != self.current_media.media_id:
+                self._live_transport_media_id = self.current_media.media_id
+                self._live_transport_seconds = None
+            if self._live_transport_seconds is not None:
+                source_seconds = max(
+                    float(self._live_transport_seconds), source_seconds)
+            self._live_transport_seconds = source_seconds
         timeline_seconds = self._source_to_timeline_seconds(source_seconds)
         timeline_duration = self._timeline_duration()
         if not self.seek.isSliderDown():
             self.seek.setValue(round(timeline_seconds * 1000))
         self.timeline.set_position(source_seconds)
+        self._sync_audio_selection_visualizer(source_seconds)
         if self.current_media:
             self._sync_playback_face_overlay(
                 self.current_media.frame_for_seconds(source_seconds))
@@ -6343,7 +7656,13 @@ class ScenespyApp(QMainWindow):
             effect.setOpacity(.58 if locked else 1.0)
 
     def _show_processing_frame(self, image, seconds=-1.0):
-        if not self._processing_preview_active or image is None:
+        if not self._processing_preview_active:
+            return
+        if seconds >= 0:
+            self._animate_processing_position(seconds)
+        if image is None:
+            if self.processing_preview.text() == "Preparing preview":
+                self.processing_preview.setText("Analyzing audio")
             return
         try:
             rgb = image.convert("RGB")
@@ -6355,8 +7674,6 @@ class ScenespyApp(QMainWindow):
             self.processing_preview.set_source_pixmap(QPixmap.fromImage(qimage))
             if self._processing_preview_first_frame_at is None:
                 self._processing_preview_first_frame_at = time.monotonic()
-            if seconds >= 0:
-                self._animate_processing_position(seconds)
         except Exception:
             pass
 
@@ -6463,18 +7780,28 @@ class ScenespyApp(QMainWindow):
         if not hasattr(self, "preanalysis_cut_button"):
             return
         frame = self._playhead_cut_frame()
-        enabled = self._can_add_cut_frame(frame)
+        can_add = self._can_add_cut_frame(frame)
+        # Crossing an existing marker must not briefly dim the visible
+        # scissors controls.  _add_cut_frame() still rejects duplicates; keep
+        # the button disabled only when editing itself is unavailable or the
+        # playhead is at a media boundary.
+        button_enabled = bool(
+            self.current_media and
+            not self._current_media_is_processing() and
+            0 < frame < self.current_media.total_frames)
         duplicate = bool(self.current_media and any(
             cut.frame == frame for cut in self.current_media.cuts))
         tooltip = ("A cut already exists at the playhead" if duplicate else
                    "Add cut at playhead (Ctrl+K)")
-        self.preanalysis_cut_button.setEnabled(enabled)
+        if self.preanalysis_cut_button.isEnabled() != button_enabled:
+            self.preanalysis_cut_button.setEnabled(button_enabled)
         self.preanalysis_cut_button.setToolTip(tooltip)
         if hasattr(self, "segment_cut_button"):
-            self.segment_cut_button.setEnabled(enabled)
+            if self.segment_cut_button.isEnabled() != button_enabled:
+                self.segment_cut_button.setEnabled(button_enabled)
             self.segment_cut_button.setToolTip(tooltip)
         if hasattr(self, "add_cut_action"):
-            self.add_cut_action.setEnabled(enabled)
+            self.add_cut_action.setEnabled(can_add)
 
     def add_cut_at(self, seconds):
         frame = (self.current_media.frame_for_seconds(seconds)
@@ -6883,6 +8210,14 @@ class ScenespyApp(QMainWindow):
             frame = self.current_media.frame_for_seconds(seconds)
             if direction > 0:
                 frame = max(0, frame - 1)
+            if self.current_media.mode == "audio":
+                seconds = self.current_media.seconds_for_frame(frame)
+                self._audio_selection_focus_seconds = seconds
+                self.player.pause()
+                self.timeline.set_position(seconds)
+                self.player.setPosition(round(seconds * 1000))
+                self._sync_audio_selection_visualizer(seconds)
+                return
             self._show_segment_still(frame)
             return
         event = self.selected_cut
@@ -7027,6 +8362,7 @@ class ScenespyApp(QMainWindow):
             self.selection_detail.setText("Select a marker to inspect it.")
             self.selection_preview.clear_source()
             self.selection_preview.hide()
+            self._sync_audio_selection_visualizer()
             return
         if isinstance(event, FaceEvent):
             self.segment_cut_button.setVisible(False)
@@ -7312,6 +8648,85 @@ class ScenespyApp(QMainWindow):
         return cuts, [], sorted(removed)
 
     @staticmethod
+    def _mapped_audio_timeline(mapping, analysis_regions,
+                               excluded_ranges, removed_ranges):
+        """Map detected audio regions while retaining complete source coverage."""
+        normalized = []
+        for start, end in analysis_regions:
+            start = max(0, min(int(start), mapping.analysis_frames))
+            end = max(start, min(int(end), mapping.analysis_frames))
+            if end > start:
+                normalized.append((start, end))
+        analysis_boundaries = sorted({
+            frame for region in normalized for frame in region})
+        boundaries, unavailable = mapping.rebuild_segments(analysis_boundaries)
+        segments = list(zip(boundaries, boundaries[1:]))
+        active_source_ranges = []
+        for region_start, region_end in normalized:
+            for analysis_start, analysis_end, source in mapping._pieces:
+                overlap_start = max(region_start, analysis_start)
+                overlap_end = min(region_end, analysis_end)
+                if overlap_end <= overlap_start:
+                    continue
+                active_source_ranges.append((
+                    source.start + overlap_start - analysis_start,
+                    source.start + overlap_end - analysis_start,
+                ))
+        omitted_ranges = [*excluded_ranges, *removed_ranges]
+        removed = set(unavailable)
+        removed.update(
+            index for index, (start, end) in enumerate(segments, 1)
+            if any(a <= start and end <= b for a, b in omitted_ranges))
+        excluded = {
+            index for index, (start, end) in enumerate(segments, 1)
+            if index not in removed and not any(
+                active_start <= start and end <= active_end
+                for active_start, active_end in active_source_ranges)
+        }
+        cuts = [CutEvent(frame, "audio", original_frame=frame)
+                for frame in boundaries[1:-1]]
+        return cuts, sorted(excluded), sorted(removed)
+
+    @staticmethod
+    def _canonical_audio_regions(media, mapping, engine):
+        """Map audio-time boundaries to the real VFR frame timeline."""
+        seconds_regions = list(
+            getattr(engine, "regions_seconds", None) or [])
+        if not media.frame_times or not mapping.is_identity or not seconds_regions:
+            return list(engine.regions)
+        regions = []
+        for start_seconds, end_seconds in seconds_regions:
+            start = media.frame_for_seconds(start_seconds)
+            end = media.frame_for_seconds(end_seconds)
+            start = max(0, min(media.total_frames, int(start)))
+            end = min(
+                media.total_frames,
+                max(start + 1, int(end)))
+            if end > start:
+                regions.append((start, end))
+        return regions
+
+    @staticmethod
+    def _mapped_audio_levels(media, mapping, levels, window_seconds):
+        """Restore compact proxy levels to their original source positions."""
+        step = max(float(window_seconds or 0), 0.001)
+        count = max(1, int(math.ceil(max(0.0, media.duration) / step)))
+        result = [-96.0] * count
+        if mapping.analysis_frames <= 0:
+            return result
+        for index, value in enumerate(levels):
+            analysis_frame = min(
+                mapping.analysis_frames - 1,
+                max(0, int((index + .5) * step * media.fps)))
+            source_frame = mapping.to_source(analysis_frame)
+            if source_frame is None:
+                continue
+            source_seconds = media.seconds_for_frame(source_frame)
+            target = min(count - 1, max(0, int(source_seconds / step)))
+            result[target] = float(value)
+        return result
+
+    @staticmethod
     def _interval_analysis_boundaries(total_frames, fps, interval):
         fps = max(float(fps or 0), 0.001)
         duration = max(int(total_frames) / fps, 1.0)
@@ -7542,6 +8957,103 @@ class ScenespyApp(QMainWindow):
             return False
         return self._install_face_dependencies()
 
+    @staticmethod
+    def _audio_track_label(track, index):
+        parts = [f"Track {index + 1}"]
+        title = str(track.get("title") or "").strip()
+        language = str(track.get("language") or "").strip()
+        if title:
+            parts.append(title)
+        if language:
+            parts.append(language.upper())
+        details = []
+        codec = str(track.get("codec") or "").strip()
+        layout = str(track.get("layout") or "").strip()
+        channels = int(track.get("channels") or 0)
+        sample_rate = int(track.get("sample_rate") or 0)
+        if codec:
+            details.append(codec)
+        if layout:
+            details.append(layout)
+        elif channels:
+            details.append(f"{channels} channels")
+        if sample_rate:
+            details.append(f"{sample_rate / 1000:g} kHz")
+        label = " · ".join(parts)
+        return f"{label}\n{' · '.join(details)}" if details else label
+
+    def _choose_audio_track(self, media):
+        tracks = list(getattr(media, "audio_tracks", None) or [])
+        if not tracks:
+            media.audio_stream_index = 0
+            return True
+        if len(tracks) == 1:
+            media.audio_stream_index = 0
+            return True
+
+        dialog = QDialog(self)
+        dialog.setObjectName("audioTrackDialog")
+        dialog.setWindowTitle("Choose audio track")
+        dialog.setModal(True)
+        dialog.setMinimumWidth(440)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(12)
+
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        icon = QLabel()
+        icon.setPixmap(qta.icon(
+            "fa6s.volume-high", color="#4295dd", scale_factor=.92
+        ).pixmap(QSize(38, 38)))
+        icon.setFixedSize(42, 42)
+        header.addWidget(icon, 0, Qt.AlignmentFlag.AlignTop)
+        copy_layout = QVBoxLayout()
+        copy_layout.setSpacing(3)
+        title = QLabel("Choose the audio track to analyze")
+        title.setStyleSheet("font-size:12px; font-weight:700; color:#f3f4f6;")
+        description = QLabel(
+            f"{Path(media.path).name}\nOnly the selected track will be used for audio detection.")
+        description.setObjectName("muted")
+        description.setWordWrap(True)
+        copy_layout.addWidget(title)
+        copy_layout.addWidget(description)
+        header.addLayout(copy_layout, 1)
+        layout.addLayout(header)
+
+        choices = QFrame()
+        choices.setObjectName("selectionCard")
+        choices_layout = QVBoxLayout(choices)
+        choices_layout.setContentsMargins(8, 7, 8, 7)
+        choices_layout.setSpacing(1)
+        group = QButtonGroup(dialog)
+        selected = min(
+            max(0, int(getattr(media, "audio_stream_index", 0))),
+            len(tracks) - 1)
+        for index, track in enumerate(tracks):
+            radio = QRadioButton(self._audio_track_label(track, index))
+            radio.setChecked(index == selected)
+            group.addButton(radio, index)
+            choices_layout.addWidget(radio)
+        layout.addWidget(choices)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok |
+            QDialogButtonBox.StandardButton.Cancel)
+        ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok_button.setText("Analyze selected track")
+        ok_button.setObjectName("primary")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        checked = group.checkedId()
+        if checked < 0:
+            return False
+        media.audio_stream_index = checked
+        return True
+
     def analyze(self):
         if not self.current_media or self.task: return
         if self.batch_mode:
@@ -7550,9 +9062,16 @@ class ScenespyApp(QMainWindow):
         mode = self.mode.currentData()
         if mode == "faces" and not self._ensure_face_dependencies():
             return
+        if mode == "audio" and not self._choose_audio_track(self.current_media):
+            self.statusBar().showMessage("Audio analysis cancelled", 4000)
+            return
         self.player.pause()
         media, interval = self.current_media, self.interval.value()
-        media.mode, media.sensitivity = mode, self.sensitivity.currentText()
+        media.mode, media.sensitivity = mode, self._selected_sensitivity()
+        if mode == "audio" and media.sensitivity == "Custom":
+            media.audio_threshold_dbfs = self.audio_threshold.value()
+        if mode == "audio":
+            self._sync_player_audio_track()
         media.interval = interval
         media.acceleration = self.accel.currentData() or "cpu"
         frame_map, excluded_ranges, removed_ranges = self._analysis_edit_plan(media)
@@ -7563,6 +9082,12 @@ class ScenespyApp(QMainWindow):
         self._set_progress_metrics(0, 0, mode, stage="detected")
         media.analyzed = False
         media.exported = False
+        if mode == "audio":
+            # Live chunks are disposable visual feedback.  The completion
+            # handler replaces this list wholesale with the exact result.
+            media.audio_levels = []
+            media.audio_stats = {}
+            media.audio_window_seconds = AudioDetectionEngine.window_seconds
         # Keep the edit plan intact while the worker runs.  Successful results
         # replace it atomically; cancellation or failure leaves it recoverable.
         self.selected_cut = None
@@ -7589,12 +9114,16 @@ class ScenespyApp(QMainWindow):
             cache = os.path.join(USER_DATA_DIR, "cache", media.media_id)
             os.makedirs(cache, exist_ok=True)
             analysis_path = media.path
-            proxy_path = os.path.join(cache, "preanalysis_proxy.mp4")
+            proxy_path = os.path.join(
+                cache, "preanalysis_proxy.mkv" if mode == "audio"
+                else "preanalysis_proxy.mp4")
             if not frame_map.is_identity:
                 analysis_path = create_analysis_proxy(
                     media.path, proxy_path, frame_map, media.fps,
                     stop_cb=task.isInterruptionRequested,
-                    timings=pipeline_timings)
+                    timings=pipeline_timings,
+                    audio_stream_index=(media.audio_stream_index
+                                        if mode == "audio" else None))
 
             def final_timeline(analysis_boundaries):
                 return self._mapped_timeline(
@@ -7628,6 +9157,40 @@ class ScenespyApp(QMainWindow):
                     finally:
                         if not face_complete:
                             remove_owned_directory(engine._output_dir, cache)
+                if mode == "audio":
+                    engine = AudioDetectionEngine(
+                        analysis_path, LogAdapter(task), ProgressAdapter(task),
+                        previewer=PreviewAdapter(task, frame_map, media.fps),
+                        profile=media.sensitivity, fps=media.fps,
+                        threshold_dbfs=(media.audio_threshold_dbfs
+                                        if media.sensitivity == "Custom"
+                                        else None),
+                        total_frames=frame_map.analysis_frames,
+                        audio_stream_index=(0 if not frame_map.is_identity else
+                                            media.audio_stream_index),
+                        waveform_callback=(
+                            (lambda start, values, seconds, duration:
+                             task.audio_waveform.emit(
+                                 media, (start, values, seconds, duration)))
+                            if frame_map.is_identity else None))
+                    task.register_cancel(engine.stop)
+                    if not engine.run():
+                        raise RuntimeError(
+                            "Audio analysis stopped before producing results")
+                    cuts, excluded, removed = self._mapped_audio_timeline(
+                        frame_map, self._canonical_audio_regions(
+                            media, frame_map, engine),
+                        excluded_ranges, removed_ranges)
+                    task.segments_found.emit(
+                        media, (cuts, excluded, removed, True))
+                    audio_result = {
+                        "levels_db": self._mapped_audio_levels(
+                            media, frame_map, engine.levels_db,
+                            engine.window_seconds),
+                        "window_seconds": engine.window_seconds,
+                        "stats": engine.stats,
+                    }
+                    return ("audio", audio_result, cuts, excluded, removed)
                 cfg = PROFILES[media.sensitivity].copy()
                 cfg.update(ENCODER=accel, INFERENCE="cpu", DEBUG=False,
                            PIPELINE_TIMINGS=pipeline_timings,
@@ -7677,14 +9240,18 @@ class ScenespyApp(QMainWindow):
             raise RuntimeError("No sequence is included for analysis")
         cache = os.path.join(USER_DATA_DIR, "cache", media.media_id)
         os.makedirs(cache, exist_ok=True)
-        proxy_path = os.path.join(cache, "preanalysis_proxy.mp4")
+        proxy_path = os.path.join(
+            cache, "preanalysis_proxy.mkv" if mode == "audio"
+            else "preanalysis_proxy.mp4")
         analysis_path = media.path
         pipeline_timings = {}
         if not mapping.is_identity:
             analysis_path = create_analysis_proxy(
                 media.path, proxy_path, mapping, media.fps,
                 stop_cb=task.isInterruptionRequested,
-                timings=pipeline_timings)
+                timings=pipeline_timings,
+                audio_stream_index=(media.audio_stream_index
+                                    if mode == "audio" else None))
         try:
             previewer = PreviewAdapter(task, mapping, media.fps)
             if mode == "faces":
@@ -7715,6 +9282,89 @@ class ScenespyApp(QMainWindow):
                 finally:
                     if not face_complete:
                         remove_owned_directory(engine._output_dir, output)
+
+            if mode == "audio":
+                engine = AudioDetectionEngine(
+                    analysis_path, LogAdapter(task), ProgressAdapter(task),
+                    previewer=previewer, profile=sensitivity, fps=media.fps,
+                    threshold_dbfs=(media.audio_threshold_dbfs
+                                    if sensitivity == "Custom" else None),
+                    total_frames=mapping.analysis_frames,
+                    audio_stream_index=(0 if not mapping.is_identity else
+                                        media.audio_stream_index),
+                    waveform_callback=(
+                        (lambda start, values, seconds, duration:
+                         task.audio_waveform.emit(
+                             media, (start, values, seconds, duration)))
+                        if mapping.is_identity else None))
+                task.register_cancel(engine.stop)
+                if not engine.run():
+                    raise RuntimeError("Audio processing did not finish")
+                cuts, excluded, removed = self._mapped_audio_timeline(
+                    mapping, self._canonical_audio_regions(
+                        media, mapping, engine),
+                    excluded_ranges, removed_ranges)
+                task.segments_found.emit(
+                    media, (cuts, excluded, removed, True))
+                task.media_result_ready_at[media.media_id] = time.monotonic()
+                boundaries = [
+                    0, *(cut.frame for cut in cuts), media.total_frames]
+                unavailable = set(excluded) | set(removed)
+                numbered_export_segments = [
+                    (segment_index, segment)
+                    for segment_index, segment in enumerate(
+                        zip(boundaries, boundaries[1:]), 1)
+                    if segment_index not in unavailable]
+                export_numbers = [
+                    index for index, _segment in numbered_export_segments]
+                export_segments = [
+                    segment for _index, segment in numbered_export_segments]
+                task.media_analyzed.emit(media)
+                if not export_segments:
+                    raise RuntimeError(
+                        "No enabled audio sequences are available for export")
+                if task.isInterruptionRequested():
+                    raise RuntimeError("Audio processing was cancelled")
+                cfg = PROFILES[
+                    "Normal" if sensitivity == "Custom" else sensitivity].copy()
+                cfg["label"] = sensitivity
+                cfg.update(ENCODER=accel, INFERENCE="cpu", DEBUG=False,
+                           OUTPUT_MODE="audio",
+                           AUDIO_ANALYSIS=engine.stats,
+                           AUDIO_STREAM_INDEX=media.audio_stream_index)
+                exporter = SceneEngine(
+                    media.path, output, cfg, LogAdapter(task),
+                    ProgressAdapter(task), previewer=PreviewAdapter(task),
+                    preview_enabled=True,
+                    preview_frames=[
+                        frame for start, end in export_segments
+                        for frame in (start, max(start, end - 1))])
+                exporter.scene_mode = False
+                exporter.detected = len(export_segments)
+                exporter._start_time = time.time()
+                task.register_cancel(exporter.stop)
+                exporter.start_preview()
+                export_complete = False
+                try:
+                    exporter._cut_scenes(export_segments, export_numbers)
+                    if task.isInterruptionRequested():
+                        raise RuntimeError("Audio processing was cancelled")
+                    export_complete = True
+                finally:
+                    exporter.finish_preview(
+                        show_final=not task.isInterruptionRequested())
+                    if not export_complete:
+                        remove_owned_directory(
+                            exporter._cut_output_dir, output)
+                audio_result = {
+                    "levels_db": self._mapped_audio_levels(
+                        media, mapping, engine.levels_db,
+                        engine.window_seconds),
+                    "window_seconds": engine.window_seconds,
+                    "stats": engine.stats,
+                }
+                return (media, "audio", audio_result, cuts, excluded, removed,
+                        exported_path_size(exporter._cut_output_dir))
 
             cfg = PROFILES[sensitivity].copy()
             cfg.update(ENCODER=accel, INFERENCE="cpu", DEBUG=False,
@@ -7831,8 +9481,18 @@ class ScenespyApp(QMainWindow):
                 5000)
             return
         mode = self.mode.currentData()
+        if mode == "audio":
+            self.statusBar().showMessage(
+                "Audio Detection is unavailable for automatic queues", 5000)
+            return
         if mode == "faces" and not self._ensure_face_dependencies():
             return
+        if mode == "audio":
+            for media in media_queue:
+                if not self._choose_audio_track(media):
+                    self.statusBar().showMessage(
+                        "Audio queue cancelled", 4000)
+                    return
         output = self.project.output_folder
         if not output or not os.path.isdir(output):
             output = QFileDialog.getExistingDirectory(
@@ -7845,14 +9505,15 @@ class ScenespyApp(QMainWindow):
                 return
             self.project.output_folder = output
             self.output_button.setToolTip(f"Output folder: {output}")
-        empty_media = [media for media in media_queue
-                       if not self._media_has_processable_frames(media)]
+        empty_media = ([] if mode == "audio" else
+                       [media for media in media_queue
+                        if not self._media_has_processable_frames(media)])
         if empty_media:
             self.statusBar().showMessage(
                 "Restore at least one timeline sequence in every queued video.",
                 6000)
             return
-        sensitivity = self.sensitivity.currentText()
+        sensitivity = self._selected_sensitivity()
         interval = self.interval.value()
         accel = self.accel.currentData() or "cpu"
         self.player.pause()
@@ -7914,6 +9575,8 @@ class ScenespyApp(QMainWindow):
                             exported, len(exportable))
                     elif mode == "scene":
                         completion_label = "Complete · displaying detected scenes"
+                    elif mode == "audio":
+                        completion_label = "Complete · displaying detected audio regions"
                     else:
                         completion_label = "Complete · displaying segments"
                     if index == total:
@@ -7964,6 +9627,11 @@ class ScenespyApp(QMainWindow):
             media.exported_bytes = max(0, int(item_saved_bytes))
             if kind == "faces":
                 media.faces = events
+            elif kind == "audio":
+                media.audio_levels = list(events.get("levels_db") or [])
+                media.audio_window_seconds = float(
+                    events.get("window_seconds") or 0.05)
+                media.audio_stats = dict(events.get("stats") or {})
         if self.current_media:
             self.timeline.set_media(self.current_media)
             self._set_selection_available(self.current_media.analyzed)
@@ -7993,6 +9661,11 @@ class ScenespyApp(QMainWindow):
         media.removed_segments = removed
         if kind == "faces":
             media.faces = events
+        elif kind == "audio":
+            media.audio_levels = list(events.get("levels_db") or [])
+            media.audio_window_seconds = float(
+                events.get("window_seconds") or 0.05)
+            media.audio_stats = dict(events.get("stats") or {})
         media.analyzed = True
         media.exported = False
         self._refresh_media_metrics()
@@ -8242,8 +9915,16 @@ class ScenespyApp(QMainWindow):
                     return destination, exported_path_size(destination)
                 finally:
                     remove_owned_directory(staging, folder)
-            cfg = PROFILES[media.sensitivity].copy()
+            cfg = PROFILES[
+                "Normal" if media.sensitivity == "Custom"
+                else media.sensitivity].copy()
+            if media.mode == "audio":
+                cfg["label"] = media.sensitivity
             cfg.update(ENCODER=accel, INFERENCE="cpu", DEBUG=False)
+            if media.mode == "audio":
+                cfg["OUTPUT_MODE"] = "audio"
+                cfg["AUDIO_ANALYSIS"] = dict(media.audio_stats)
+                cfg["AUDIO_STREAM_INDEX"] = media.audio_stream_index
             if media.frame_times:
                 cfg["FRAME_TIMES"] = media.frame_times
             engine = SceneEngine(
@@ -8355,6 +10036,7 @@ class ScenespyApp(QMainWindow):
         task.preview.connect(self._show_processing_frame)
         task.face_found.connect(self._live_face_found)
         task.segments_found.connect(self._live_segments_found)
+        task.audio_waveform.connect(self._live_audio_waveform)
         task.media_started.connect(self.batch_media_started)
         task.media_analyzed.connect(self.batch_media_analyzed)
         task.media_finished.connect(self.batch_media_finished)
@@ -8511,6 +10193,7 @@ class ScenespyApp(QMainWindow):
             self.preanalysis_cut_button.setEnabled(False)
         for control in (self.mode, self.sensitivity, self.interval, self.accel):
             control.setEnabled(not working)
+        self._sync_custom_threshold_visibility()
         self._update_transport_access()
         if not working:
             self._mode_changed()
@@ -8634,22 +10317,34 @@ class ScenespyApp(QMainWindow):
                                self.face_reset_button,
                                self.remove_button):
                     button.setVisible(has_selection)
+        audio_results = bool(
+            self.current_media and self.current_media.analyzed and
+            self.current_media.mode == "audio" and
+            not self._current_media_is_processing())
+        show_audio_metrics = audio_results and not has_selection
+        if hasattr(self, "audio_metrics"):
+            self.audio_metrics.setVisible(show_audio_metrics)
+            self.audio_enabled_filter_button.setVisible(show_audio_metrics)
+            self.audio_disabled_filter_button.setVisible(show_audio_metrics)
         self.progress_metrics.setVisible(
             getattr(self, "_metric_stage", None) is not None and
             getattr(self, "_metric_mode", None) != "faces" and
-            not has_selection)
+            not has_selection and not show_audio_metrics)
 
     def _refresh_media_metrics(self):
         self._invalidate_playback_face_index()
         media = self.current_media
+        self._update_sensitivity_tooltips()
         if not media or not media.analyzed:
             self._set_progress_metrics(
                 mode=(media.mode if media else None), stage=None)
             return
-        unavailable = set(media.excluded_segments) | set(media.removed_segments)
+        excluded = set(media.excluded_segments)
+        removed = set(media.removed_segments)
+        unavailable = excluded | removed
         detected_segments = sum(
             1 for index, _segment in enumerate(media.segments(), 1)
-            if index not in set(media.removed_segments))
+            if index not in removed)
         available_segments = sum(
             1 for index, _segment in enumerate(media.segments(), 1)
             if index not in unavailable)
@@ -8661,6 +10356,18 @@ class ScenespyApp(QMainWindow):
             self._set_progress_metrics(
                 detected, saved, media.mode,
                 stage="cut" if media.exported else "detected")
+        elif media.mode == "audio":
+            disabled_segments = sum(
+                1 for index, _segment in enumerate(media.segments(), 1)
+                if index in excluded and index not in removed)
+            self.audio_enabled_metric.setText(
+                f"Enabled sequences: {available_segments}")
+            self.audio_disabled_metric.setText(
+                f"Disabled sequences: {disabled_segments}")
+            self._set_progress_metrics(
+                available_segments,
+                available_segments if media.exported else 0,
+                media.mode, stage="cut" if media.exported else "detected")
         else:
             self._set_progress_metrics(
                 detected_segments, available_segments if media.exported else 0,
@@ -8692,20 +10399,49 @@ class ScenespyApp(QMainWindow):
         if self.current_media is media:
             self.timeline.append_live_face(media, event)
 
+    def _live_audio_waveform(self, media, payload):
+        """Append one preview chunk and repaint only existing waveform paths."""
+        if (not self.task or not media or media.mode != "audio" or
+                media.analyzed or not isinstance(payload, tuple) or
+                len(payload) != 4):
+            return
+        start, values, _seconds, _duration = payload
+        start = max(0, int(start))
+        values = [float(value) for value in values]
+        if start == 0:
+            media.audio_levels = []
+        if start > len(media.audio_levels):
+            media.audio_levels.extend(
+                [-96.0] * (start - len(media.audio_levels)))
+        overlap = max(0, len(media.audio_levels) - start)
+        replace = min(overlap, len(values))
+        if replace:
+            media.audio_levels[start:start + replace] = values[:replace]
+        if replace < len(values):
+            media.audio_levels.extend(values[replace:])
+        media.audio_window_seconds = AudioDetectionEngine.window_seconds
+        if self.current_media is media:
+            self.timeline.refresh_live_audio_waveform()
+
     def _live_segments_found(self, media, result):
         """Receive the definitive cut layout without committing project data."""
         task = self.task
         if not task or not media or not isinstance(result, tuple):
             return
-        cuts, removed, finalized = result
+        if len(result) == 4:
+            cuts, excluded, removed, finalized = result
+        else:
+            cuts, removed, finalized = result
+            excluded = []
         task.live_segments[media.media_id] = (
-            list(cuts), list(removed), bool(finalized))
+            list(cuts), list(excluded), list(removed), bool(finalized))
         if self.current_media is media:
             self.timeline.show_live_segments(
                 # Progressive Scene Detection updates remain lightweight.
                 # Final layouts use the background thumbnail decoder shared
                 # with normal mode, so the complete indicators remain cheap.
-                media, cuts, removed, load_thumbnails=bool(finalized))
+                media, cuts, removed, excluded=excluded,
+                load_thumbnails=bool(finalized))
 
     def _restore_live_results_for_current(self):
         task = self.task
@@ -8723,12 +10459,13 @@ class ScenespyApp(QMainWindow):
         result = task.live_segments.get(media.media_id)
         if result is None:
             return
-        cuts, removed, finalized = result
+        cuts, excluded, removed, finalized = result
         if cuts is None:
             self.timeline.begin_live_segments(media)
             return
         self.timeline.show_live_segments(
-            media, cuts, removed, load_thumbnails=finalized)
+            media, cuts, removed, excluded=excluded,
+            load_thumbnails=finalized)
 
     def _set_progress_value(self, value, immediate=False):
         target = max(self.progress.minimum(), min(self.progress.maximum(), int(value)))
@@ -8763,7 +10500,7 @@ class ScenespyApp(QMainWindow):
             self.task.live_faces.setdefault(media.media_id, [])
         elif self.task:
             self.task.live_segments.setdefault(
-                media.media_id, (None, None, False))
+                media.media_id, (None, None, None, False))
         if self.task:
             self.task.media_progress[media.media_id] = (0, "Processing")
         try:
@@ -8804,6 +10541,11 @@ class ScenespyApp(QMainWindow):
             media.removed_segments = list(removed)
             if kind == "faces":
                 media.faces = list(events)
+            elif kind == "audio":
+                media.audio_levels = list(events.get("levels_db") or [])
+                media.audio_window_seconds = float(
+                    events.get("window_seconds") or 0.05)
+                media.audio_stats = dict(events.get("stats") or {})
             media.exported_bytes = max(0, int(saved_bytes))
         if succeeded:
             self._batch_analyzed_media.discard(media.media_id)
@@ -8969,6 +10711,10 @@ class ScenespyApp(QMainWindow):
         self._batch_analyzed_media.clear()
         self._batch_completed_media.clear()
         failed_media = self.processing_media
+        if (failed_media and failed_media.mode == "audio" and
+                not failed_media.analyzed):
+            failed_media.audio_levels = []
+            failed_media.audio_stats = {}
         if failed_media:
             # Keep normal-mode failures visible in Media just like failures
             # belonging to an automatic queue.
@@ -8990,6 +10736,10 @@ class ScenespyApp(QMainWindow):
         self._batch_analyzed_media.clear()
         self._batch_completed_media.clear()
         cancelled_media = self.processing_media
+        if (cancelled_media and cancelled_media.mode == "audio" and
+                not cancelled_media.analyzed):
+            cancelled_media.audio_levels = []
+            cancelled_media.audio_stats = {}
         self._finish_task_ui(task, "Stopped")
         if self.current_media:
             self.timeline.rebuild()
@@ -9017,6 +10767,11 @@ class ScenespyApp(QMainWindow):
                         media.exported = False
                         if media.mode == "faces":
                             media.faces = []
+                        elif media.mode == "audio":
+                            # Live waveform chunks are UI-only and must never
+                            # become resumable project analysis data.
+                            media.audio_levels = []
+                            media.audio_stats = {}
             selected_project = ScenespyProject(
                 media=saved_media,
                 output_folder=self.project.output_folder,
@@ -9027,7 +10782,9 @@ class ScenespyApp(QMainWindow):
         else:
             media = self.current_media
             media.mode = self.mode.currentData()
-            media.sensitivity = self.sensitivity.currentText()
+            media.sensitivity = self._selected_sensitivity()
+            if media.mode == "audio" and media.sensitivity == "Custom":
+                media.audio_threshold_dbfs = self.audio_threshold.value()
             media.interval = self.interval.value()
             media.acceleration = self.accel.currentData() or "cpu"
             selected_project = ScenespyProject(

@@ -1,6 +1,6 @@
 # Scenespy
 
-Scenespy is a desktop app designed to detect different scenes in a video and automatically separate them. It can detect scene changes, cut videos by fixed time intervals, or extract faces found in the video. It helps streamline the content creation workflow for people who work with video. Its core editing and cutting modes are lightweight, while optional AI packages are used for face detection.
+Scenespy is a desktop app designed to detect and review useful moments in video. It can detect visual scene changes, contextual audio activity, cut videos by fixed time intervals, or extract faces. It helps streamline the content creation workflow for people who work with video. Its core editing and cutting modes are lightweight, while optional AI packages are used for face detection.
 
 The goal is simple: choose a video, choose an output folder, select the cutting mode, and let the app process it.
 
@@ -21,13 +21,14 @@ Detection and cutting of video scenes:
 ## What the app does
 
 - Detects video scenes and places editable cut markers on a timeline.
+- Detects contextual audio activity, preserves the complete source timeline, and selects active regions for export.
 - Splits videos by time interval using markers that can be adjusted before export.
 - Detects faces and places reviewable face events at the moments where they appear.
 - Plays video and audio inside the editor with play, pause, seek, and skip controls.
 - Saves non-destructive `.scenespy` projects so analysis can be reviewed later.
 - Processes one or multiple videos in queue.
 - Creates an organized output folder for each process.
-- Generates metadata files such as `scenes.json` and, when necessary, `cut_errors.json`.
+- Generates auditable metadata such as `scenes.json`, `audio.json`, and, when necessary, `cut_errors.json`.
 
 ## How to use
 If you want to use scenespy directly in Google Colab or other cloud services: [Scenespy ipynb](https://github.com/guilhermejaques/scenespy/blob/main/Scenespy_Colab.ipynb)
@@ -37,6 +38,7 @@ If you want to use scenespy directly in Google Colab or other cloud services: [S
 3. In **Output folder**, choose where the files will be saved.
 4. Select the mode:
    - **Scene detection**
+   - **Audio detection**
    - **Every seconds**
    - **Detect faces**
 5. Adjust sensitivity if necessary.
@@ -55,6 +57,10 @@ The source video is never modified. Final files are created only when the review
 
 Analyzes the video and tries to find natural scene changes to cut the video. Useful for movies, series, trailers, gameplay videos, with no size limit.  
 This is the mode that requires the most from the machine because of the statistical pipeline that tries to identify the difference between one scene and another.
+
+### Audio detection
+
+Analyzes the selected audio track in small windows and combines adaptive dBFS levels, noise-floor estimation, energy changes, onset detection, hysteresis, and contextual padding. Detected regions remain active for export; non-detected regions can be reviewed and included manually. The timeline renders the real dBFS envelope in white above the active threshold and red below it. Auto calculates a threshold from the recording, while Custom accepts a fixed dBFS value. The selected audio track, exact half-open frame ranges, threshold statistics, timing audit, and exported clip results are recorded in `audio.json`; `scenes.json` is also written for compatibility with existing integrations.
 
 ### Every seconds
 
@@ -81,6 +87,8 @@ IMPORTANT: Every video is unique, so if one sensitivity mode worked for a specif
 - **AMD**: can accelerate video encoding through FFmpeg/AMF on compatible systems. Does not accelerate face mode.
 - **Intel**: can accelerate video encoding through FFmpeg/QSV on compatible systems. Does not accelerate face mode.
 - **Apple**: can accelerate video encoding through FFmpeg/VideoToolbox on macOS. On compatible Apple Silicon systems, face detection can also use PyTorch MPS.
+
+Audio analysis itself runs on CPU because its streaming signal-processing pipeline does not benefit meaningfully from GPU setup. The selected hardware accelerator can still be used when exporting detected regions.
 
 Today, the most relevant way to accelerate processing is with NVIDIA CUDA, but the app will work fine even if you do not use CUDA.
 
@@ -195,6 +203,7 @@ python -m pip install --force-reinstall torch==2.5.1 torchvision==0.20.1
 With CPU:
 
 - **Scene detection** works.
+- **Audio detection** works.
 - **Every seconds** works.
 - **Detect faces** works, but may be slower.
 - NVIDIA/AMD/Intel/Apple acceleration may not appear or may not be used.
@@ -237,7 +246,7 @@ Even without PyTorch CUDA, the **NVIDIA** option can still accelerate video cutt
 
 This means:
 
-- **Scene detection** and **Every seconds** can use NVIDIA for encoding.
+- **Scene detection**, **Audio detection**, and **Every seconds** can use NVIDIA for encoding.
 - **Detect faces** falls back to CPU if `torch.cuda.is_available()` is `False`.
 
 The installation process is standard (with Python 3.11, FFmpeg, and FFprobe installed).
