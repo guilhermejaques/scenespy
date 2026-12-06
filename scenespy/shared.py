@@ -379,11 +379,14 @@ MODE_ACCEL_COMPAT = {
     "audio": {"encoder": {"cpu", "nvidia", "amd", "intel", "apple"}, "inference": {"cpu"}},
     "interval": {"encoder": {"cpu", "nvidia", "amd", "intel", "apple"}, "inference": {"cpu"}},
     "faces": {"encoder": {"cpu"}, "inference": {"cpu", "nvidia", "apple"}},
+    "reconstruction": {"encoder": {"cpu", "nvidia", "amd", "intel", "apple"}, "inference": {"cpu"}},
+    "search": {"encoder": {"cpu", "nvidia", "amd", "intel", "apple"}, "inference": {"cpu"}},
 }
 
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
 
-MODE_ABBREV = {"faces": "FD", "scene": "SD", "audio": "AD", "interval": "ES"}
+MODE_ABBREV = {"faces": "FD", "scene": "SD", "audio": "AD", "interval": "ES",
+               "reconstruction": "RC", "search": "SE"}
 
 
 def status_labels(mode):
@@ -392,6 +395,8 @@ def status_labels(mode):
         "audio": ("Audio regions", "Regions cut"),
         "interval": ("Segments total", "Segments cut"),
         "faces": ("Faces detected", "Faces saved"),
+        "reconstruction": ("Matches found", "Segments rebuilt"),
+        "search": ("Matches found", "Results saved"),
     }.get(mode, ("Items detected", "Items done"))
 
 

@@ -1,0 +1,902 @@
+"""Visual search and edit reconstruction primitives.
+
+The engine is deliberately independent from Qt.  It builds a reusable,
+low-resolution visual index and uses temporal continuity to distinguish real
+matches from visually similar isolated frames.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import time
+from dataclasses import asdict, dataclass
+from fractions import Fraction
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .shared import (CREATE_NO_WINDOW, external_process_env, ffmpeg_path,
+                     ffprobe_path,
+                     register_child_process, run_hidden_cancelable,
+                     unregister_child_process)
+
+
+INDEX_VERSION = 3
+SAMPLE_WIDTH = 160
+SAMPLE_HEIGHT = 90
+
+
+@dataclass(frozen=True)
+class VisualMatch:
+    reference_seconds: float
+    source_seconds: float
+    similarity: float
+
+
+@dataclass(frozen=True)
+class ReconstructionSegment:
+    reference_start: float
+    reference_end: float
+    source_start: float | None
+    source_end: float | None
+    confidence: float
+    matched: bool
+
+
+@dataclass(frozen=True)
+class VideoTiming:
+    fps: float
+    duration: float
+    total_frames: int
+    width: int = 0
+    height: int = 0
+    has_audio: bool = False
+    audio_tracks: int = 0
+
+
+def _read_exact(stream, size):
+    chunks = []
+    remaining = int(size)
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _parse_rate(value):
+    text = str(value or "").strip()
+    if not text or text in {"0/0", "N/A"}:
+        return 0.0
+    try:
+        return float(Fraction(text))
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def probe_video_timing(path):
+    command = [
+        ffprobe_path(),
+        "-v", "error",
+        "-show_entries", (
+            "stream=codec_type,avg_frame_rate,r_frame_rate,nb_frames,width,height:"
+            "format=duration"),
+        "-of", "json", str(path),
+    ]
+    completed = subprocess.run(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL, env=external_process_env(),
+        creationflags=CREATE_NO_WINDOW, check=False)
+    if completed.returncode:
+        raise RuntimeError(completed.stderr.decode(errors="replace").strip() or
+                           "FFprobe could not inspect the video")
+    payload = json.loads(completed.stdout.decode("utf-8"))
+    streams = payload.get("streams") or []
+    stream = next((item for item in streams
+                   if item.get("codec_type") == "video"), {})
+    fps = (_parse_rate(stream.get("avg_frame_rate")) or
+           _parse_rate(stream.get("r_frame_rate")))
+    duration = float((payload.get("format") or {}).get("duration") or 0.0)
+    try:
+        total_frames = int(stream.get("nb_frames") or 0)
+    except (TypeError, ValueError):
+        total_frames = 0
+    if total_frames <= 0 and fps > 0 and duration > 0:
+        total_frames = int(round(duration * fps))
+    if fps <= 0 or duration <= 0:
+        raise RuntimeError("The video has invalid timing information")
+    audio_track_count = sum(
+        item.get("codec_type") == "audio" for item in streams)
+    return VideoTiming(
+        fps, duration, max(1, total_frames),
+        int(stream.get("width") or 0), int(stream.get("height") or 0),
+        audio_track_count > 0, audio_track_count)
+
+
+def _structural_descriptor(gray):
+    gray = cv2.resize(gray, (64, 64), interpolation=cv2.INTER_AREA)
+    gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4)).apply(gray)
+    normalized = gray.astype(np.float32) / 255.0
+    dct = cv2.dct(normalized)[:12, :12].reshape(-1)[1:]
+    gx = cv2.Sobel(normalized, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(normalized, cv2.CV_32F, 0, 1, ksize=3)
+    edge = cv2.magnitude(gx, gy)
+    projections = np.concatenate((
+        cv2.resize(edge.mean(axis=0)[None, :], (32, 1)).reshape(-1),
+        cv2.resize(edge.mean(axis=1)[:, None], (1, 18)).reshape(-1),
+    ))
+    descriptor = np.concatenate((dct, projections)).astype(np.float32)
+    descriptor -= descriptor.mean()
+    norm = float(np.linalg.norm(descriptor))
+    if norm > 1e-8:
+        descriptor /= norm
+    return descriptor
+
+
+def frame_descriptor(frame):
+    """Return a compact, overlay-resistant structural descriptor.
+
+    Color is intentionally discarded. Multiple views prevent a subtitle,
+    corner watermark or letterbox from dominating the comparison while the
+    full view still helps when the edit itself is cropped or zoomed.
+    """
+    if frame is None or not getattr(frame, "size", 0):
+        raise ValueError("A non-empty image is required")
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    height, width = gray.shape[:2]
+    borderless = gray[
+        int(height * .06):max(int(height * .94), int(height * .06) + 1),
+        int(width * .04):max(int(width * .96), int(width * .04) + 1),
+    ]
+    safe_center = gray[
+        int(height * .14):max(int(height * .78), int(height * .14) + 1),
+        int(width * .10):max(int(width * .90), int(width * .10) + 1),
+    ]
+    return np.stack((
+        _structural_descriptor(gray),
+        _structural_descriptor(borderless),
+        _structural_descriptor(safe_center),
+    )).astype(np.float32)
+
+
+def descriptor_similarity(left, right):
+    """Fuse full and protected views without weakening a clean full match."""
+    left = np.asarray(left, dtype=np.float32).reshape(3, -1)
+    right = np.asarray(right, dtype=np.float32).reshape(3, -1)
+    views = np.einsum("vd,vd->v", left, right)
+    protected = .30 * views[0] + .25 * views[1] + .45 * views[2]
+    return float(max(views[0], protected))
+
+
+def _pairwise_descriptor_scores(reference, source):
+    if not len(reference) or not len(source):
+        return np.empty((len(reference), len(source)), dtype=np.float32)
+    views = np.einsum("nvd,mvd->nmv", reference, source)
+    protected = .30 * views[:, :, 0] + .25 * views[:, :, 1] + .45 * views[:, :, 2]
+    return np.maximum(views[:, :, 0], protected).astype(np.float32)
+
+
+def _confirmed_boundary_index(scores, entering, threshold=.78,
+                              confirmation_frames=3):
+    values = np.asarray(scores, dtype=np.float32)
+    confirmed = values >= float(threshold)
+    width = max(1, int(confirmation_frames))
+    if len(values) < width:
+        return None
+    runs = np.convolve(confirmed.astype(np.int16), np.ones(width, dtype=np.int16),
+                       mode="valid") == width
+    indices = np.flatnonzero(runs)
+    if not len(indices):
+        return None
+    if entering:
+        return int(indices[0])
+    return int(indices[-1] + width)
+
+
+def _sample_frames(path, interval_seconds, stop_cb=None,
+                   output_width=SAMPLE_WIDTH, output_height=SAMPLE_HEIGHT):
+    native_cadence = interval_seconds is None
+    interval = None if native_cadence else max(0.05, float(interval_seconds))
+    timing = probe_video_timing(path) if native_cadence else None
+    output_width = max(16, int(output_width))
+    output_height = max(16, int(output_height))
+    frame_size = output_width * output_height * 3
+    filters = []
+    if not native_cadence:
+        filters.append(f"fps=1/{interval:.9f}")
+    filters.extend((
+        f"scale={output_width}:{output_height}:force_original_aspect_ratio=decrease",
+        f"pad={output_width}:{output_height}:(ow-iw)/2:(oh-ih)/2:black",
+    ))
+    command = [
+        ffmpeg_path(), "-v", "error", "-i", str(path),
+        "-vf", ",".join(filters),
+        "-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+    ]
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL, env=external_process_env(),
+        creationflags=CREATE_NO_WINDOW)
+    register_child_process(process)
+    index = 0
+    try:
+        while True:
+            if stop_cb and stop_cb():
+                process.terminate()
+                break
+            raw = _read_exact(process.stdout, frame_size)
+            if len(raw) != frame_size:
+                break
+            frame = np.frombuffer(raw, dtype=np.uint8).reshape(
+                output_height, output_width, 3)
+            seconds = (index / timing.fps if native_cadence else index * interval)
+            yield seconds, frame
+            index += 1
+        return_code = process.wait()
+        if return_code and not (stop_cb and stop_cb()):
+            error = process.stderr.read().decode(errors="replace").strip()
+            raise RuntimeError(error or "FFmpeg could not sample the video")
+    finally:
+        unregister_child_process(process)
+        for stream in (process.stdout, process.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def _window_descriptors(path, start_seconds, duration_seconds, output_fps,
+                        stop_cb=None):
+    """Decode a short bounded window at a common comparison cadence."""
+    start = max(0.0, float(start_seconds))
+    duration = max(0.05, float(duration_seconds))
+    rate = max(1.0, float(output_fps))
+    frame_size = SAMPLE_WIDTH * SAMPLE_HEIGHT * 3
+    command = [
+        ffmpeg_path(), "-v", "error", "-ss", f"{start:.9f}",
+        "-i", str(path), "-t", f"{duration:.9f}",
+        "-vf", (
+            f"fps={rate:.9f},"
+            f"scale={SAMPLE_WIDTH}:{SAMPLE_HEIGHT}:force_original_aspect_ratio=decrease,"
+            f"pad={SAMPLE_WIDTH}:{SAMPLE_HEIGHT}:(ow-iw)/2:(oh-ih)/2:black"
+        ),
+        "-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+    ]
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL, env=external_process_env(),
+        creationflags=CREATE_NO_WINDOW)
+    register_child_process(process)
+    descriptors = []
+    try:
+        while True:
+            if stop_cb and stop_cb():
+                process.terminate()
+                break
+            raw = _read_exact(process.stdout, frame_size)
+            if len(raw) != frame_size:
+                break
+            frame = np.frombuffer(raw, dtype=np.uint8).reshape(
+                SAMPLE_HEIGHT, SAMPLE_WIDTH, 3)
+            descriptors.append(frame_descriptor(frame))
+        return_code = process.wait()
+        if return_code and not (stop_cb and stop_cb()):
+            error = process.stderr.read().decode(errors="replace").strip()
+            raise RuntimeError(error or "FFmpeg could not decode a refinement window")
+    finally:
+        unregister_child_process(process)
+        for stream in (process.stdout, process.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    if not descriptors:
+        return np.empty((0, 3, 0), dtype=np.float32)
+    return np.stack(descriptors).astype(np.float32)
+
+
+def _source_identity(path):
+    resolved = Path(path).resolve()
+    stat = resolved.stat()
+    payload = f"{resolved}|{stat.st_size}|{stat.st_mtime_ns}|{INDEX_VERSION}"
+    return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+class ReconstructionEngine:
+    def __init__(self, source, sample_interval=1.0, cache_dir=None,
+                 stop_cb=None, progress_cb=None, preview_cb=None,
+                 preview_size=None):
+        self.source = str(Path(source).resolve())
+        self.sample_interval = max(0.1, float(sample_interval))
+        self.cache_dir = Path(cache_dir).resolve() if cache_dir else None
+        self.stop_cb = stop_cb
+        self.progress_cb = progress_cb
+        self.preview_cb = preview_cb
+        self.preview_size = tuple(preview_size or (SAMPLE_WIDTH, SAMPLE_HEIGHT))
+        self.source_times = np.empty(0, dtype=np.float64)
+        self.source_descriptors = np.empty((0, 0), dtype=np.float32)
+
+    def _cache_path(self):
+        if not self.cache_dir:
+            return None
+        key = _source_identity(self.source)
+        return self.cache_dir / f"reconstruction-{key}.npz"
+
+    def build_index(self, force=False):
+        cache = self._cache_path()
+        if cache and cache.is_file() and not force:
+            try:
+                data = np.load(cache, allow_pickle=False)
+                if (int(data["version"]) == INDEX_VERSION and
+                        abs(float(data["interval"]) - self.sample_interval) < 1e-9):
+                    self.source_times = data["times"].astype(np.float64)
+                    self.source_descriptors = data["descriptors"].astype(np.float32)
+                    if self.progress_cb:
+                        self.progress_cb({
+                            "stage": "index_cached",
+                            "frames": len(self.source_times),
+                        })
+                    return len(self.source_times)
+            except Exception:
+                pass
+
+        started = time.monotonic()
+        times, descriptors = [], []
+        for seconds, frame in _sample_frames(
+                self.source, self.sample_interval, self.stop_cb,
+                *self.preview_size):
+            if self.preview_cb:
+                self.preview_cb(frame, "source", seconds)
+            times.append(seconds)
+            descriptor_frame = cv2.resize(
+                frame, (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+                interpolation=cv2.INTER_AREA)
+            descriptors.append(frame_descriptor(descriptor_frame))
+            if self.progress_cb and len(times) % 25 == 0:
+                self.progress_cb({"stage": "index", "frames": len(times),
+                                  "elapsed": time.monotonic() - started})
+        if not descriptors:
+            raise RuntimeError("No video frames were available for indexing")
+        if self.progress_cb:
+            self.progress_cb({"stage": "index", "frames": len(times),
+                              "elapsed": time.monotonic() - started,
+                              "complete": True})
+        self.source_times = np.asarray(times, dtype=np.float64)
+        self.source_descriptors = np.stack(descriptors).astype(np.float32)
+        if cache:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            temporary = cache.with_suffix(".tmp.npz")
+            np.savez_compressed(
+                temporary, version=INDEX_VERSION, interval=self.sample_interval,
+                times=self.source_times, descriptors=self.source_descriptors)
+            os.replace(temporary, cache)
+        return len(self.source_times)
+
+    def _ensure_index(self):
+        if not len(self.source_times):
+            self.build_index()
+
+    def match_descriptor(self, descriptor, limit=5):
+        self._ensure_index()
+        descriptor = np.asarray(descriptor, dtype=np.float32).reshape(3, -1)
+        source = self.source_descriptors.reshape(
+            len(self.source_descriptors), 3, -1)
+        views = np.einsum("nvd,vd->nv", source, descriptor)
+        protected = .30 * views[:, 0] + .25 * views[:, 1] + .45 * views[:, 2]
+        scores = np.maximum(views[:, 0], protected)
+        count = max(1, min(int(limit), len(scores)))
+        candidates = np.argpartition(scores, -count)[-count:]
+        candidates = candidates[np.argsort(scores[candidates])[::-1]]
+        return [(float(self.source_times[index]), float(scores[index]))
+                for index in candidates]
+
+    def find_image(self, image, confidence=0.94):
+        """Find an image, stopping refinement when confidence is decisive."""
+        if isinstance(image, (str, os.PathLike)):
+            frame = cv2.imread(os.fspath(image), cv2.IMREAD_COLOR)
+            if frame is None:
+                raise ValueError("The search image could not be read")
+        else:
+            frame = image
+        descriptor = frame_descriptor(frame)
+        # Adjacent frames in a quiet shot can exceed .98. Early termination is
+        # reserved for a near-identity; transformed images still complete the
+        # scan and return the global best candidate.
+        decisive_threshold = max(float(confidence), .9975)
+        if not len(self.source_times):
+            best = None
+            for seconds, source_frame in _sample_frames(
+                    self.source, None, self.stop_cb):
+                if self.preview_cb:
+                    self.preview_cb(source_frame, "source", seconds)
+                # The full-frame view is a cheap first gate. Multi-region DCT
+                # is only calculated for plausible candidates, keeping a true
+                # all-frame search practical on CPU-only systems.
+                gray = cv2.cvtColor(source_frame, cv2.COLOR_BGR2GRAY)
+                quick = _structural_descriptor(gray)
+                quick_score = float(quick @ descriptor[0])
+                if quick_score < min(.78, confidence - .12):
+                    score = quick_score
+                else:
+                    score = descriptor_similarity(
+                        frame_descriptor(source_frame), descriptor)
+                if best is None or score > best[1]:
+                    best = (seconds, score)
+                if score >= decisive_threshold:
+                    return VisualMatch(0.0, seconds, score), True
+            if best is None:
+                raise RuntimeError("No video frames were available for searching")
+            return VisualMatch(0.0, best[0], best[1]), False
+        candidates = self.match_descriptor(descriptor, limit=8)
+        timing = probe_video_timing(self.source)
+        best_time, best_score = candidates[0]
+        # An existing coarse index narrows the expensive all-frame work to a
+        # few short windows. Stop as soon as one exact candidate is decisive.
+        for candidate_time, coarse_score in candidates:
+            start = max(0.0, candidate_time - self.sample_interval)
+            window = _window_descriptors(
+                self.source, start, self.sample_interval * 2.0,
+                min(60.0, timing.fps), self.stop_cb)
+            for index, candidate_descriptor in enumerate(window):
+                score = descriptor_similarity(candidate_descriptor, descriptor)
+                seconds = start + index / min(60.0, timing.fps)
+                if score > best_score:
+                    best_time, best_score = seconds, score
+                if score >= decisive_threshold:
+                    frame_time = round(seconds * timing.fps) / timing.fps
+                    return VisualMatch(0.0, frame_time, score), True
+            if self.stop_cb and self.stop_cb():
+                break
+            if coarse_score > best_score:
+                best_time, best_score = candidate_time, coarse_score
+        best_time = round(best_time * timing.fps) / timing.fps
+        return VisualMatch(0.0, best_time, best_score), best_score >= confidence
+
+    @staticmethod
+    def _temporal_alignment(reference_times, candidate_rows,
+                            continuity_weight=0.12):
+        """Choose candidates using both appearance and edit continuity."""
+        if not candidate_rows:
+            return []
+        paths = []
+        scores = np.asarray([score for _time, score in candidate_rows[0]],
+                            dtype=np.float64)
+        paths.append(np.full(len(scores), -1, dtype=np.int32))
+        for row_index in range(1, len(candidate_rows)):
+            previous = candidate_rows[row_index - 1]
+            current = candidate_rows[row_index]
+            reference_delta = max(
+                0.001, reference_times[row_index] - reference_times[row_index - 1])
+            next_scores = np.empty(len(current), dtype=np.float64)
+            parents = np.empty(len(current), dtype=np.int32)
+            for current_index, (current_time, appearance) in enumerate(current):
+                transitions = []
+                for previous_index, (previous_time, _score) in enumerate(previous):
+                    delta_error = abs((current_time - previous_time) - reference_delta)
+                    continuity = np.exp(-delta_error / max(reference_delta, 0.25))
+                    transitions.append(scores[previous_index] +
+                                       continuity_weight * continuity)
+                parent = int(np.argmax(transitions))
+                parents[current_index] = parent
+                next_scores[current_index] = float(appearance) + transitions[parent]
+            paths.append(parents)
+            scores = next_scores
+        selected = [int(np.argmax(scores))]
+        for row_index in range(len(candidate_rows) - 1, 0, -1):
+            selected.append(int(paths[row_index][selected[-1]]))
+        selected.reverse()
+        return [candidate_rows[row][candidate] for row, candidate in enumerate(selected)]
+
+    def coarse_video_matches(self, reference, interval_seconds=1.0,
+                             candidate_limit=8):
+        """Match sampled reference frames against the indexed source."""
+        self._ensure_index()
+        reference_times, candidate_rows = [], []
+        for seconds, frame in _sample_frames(
+                reference, interval_seconds, self.stop_cb,
+                *self.preview_size):
+            if self.preview_cb:
+                self.preview_cb(frame, "target", seconds)
+            reference_times.append(seconds)
+            descriptor_frame = cv2.resize(
+                frame, (SAMPLE_WIDTH, SAMPLE_HEIGHT),
+                interpolation=cv2.INTER_AREA)
+            candidate_rows.append(self.match_descriptor(
+                frame_descriptor(descriptor_frame), limit=candidate_limit))
+            if self.progress_cb:
+                self.progress_cb({"stage": "match", "frames": len(reference_times),
+                                  "reference_seconds": seconds})
+        aligned = self._temporal_alignment(reference_times, candidate_rows)
+        return [VisualMatch(reference_time, source_time, score)
+                for reference_time, (source_time, score)
+                in zip(reference_times, aligned)]
+
+    def refine_boundary(self, reference, reference_center, source_center,
+                        entering=True, radius_seconds=1.25,
+                        minimum_similarity=.78):
+        """Refine one coarse cut using only a short, bounded frame window."""
+        reference_timing = probe_video_timing(reference)
+        source_timing = probe_video_timing(self.source)
+        comparison_fps = min(30.0, max(
+            reference_timing.fps, source_timing.fps))
+        radius = max(.25, float(radius_seconds))
+        reference_start = max(0.0, float(reference_center) - radius)
+        source_start = max(0.0, float(source_center) - radius)
+        duration = radius * 2.0
+        reference_descriptors = _window_descriptors(
+            reference, reference_start, duration, comparison_fps, self.stop_cb)
+        source_descriptors = _window_descriptors(
+            self.source, source_start, duration, comparison_fps, self.stop_cb)
+        pairwise = _pairwise_descriptor_scores(
+            reference_descriptors, source_descriptors)
+        if not pairwise.size:
+            return float(reference_center), float(source_center), 0.0
+
+        expected_shift = round(
+            ((float(source_center) - source_start) -
+             (float(reference_center) - reference_start)) * comparison_fps)
+        shift_radius = max(2, int(round(comparison_fps * .75)))
+        best = None
+        for shift in range(expected_shift - shift_radius,
+                           expected_shift + shift_radius + 1):
+            reference_indices = np.arange(len(reference_descriptors))
+            source_indices = reference_indices + shift
+            valid = ((source_indices >= 0) &
+                     (source_indices < len(source_descriptors)))
+            diagonal = pairwise[reference_indices[valid], source_indices[valid]]
+            if len(diagonal) < 3:
+                continue
+            # Boundary windows intentionally contain unmatched frames on one
+            # side. The upper quartile identifies the correct alignment while
+            # the confirmation pass below finds the actual transition.
+            quality = float(np.percentile(diagonal, 75))
+            distance_penalty = abs(shift - expected_shift) * 0.0005
+            candidate = (quality - distance_penalty, shift, valid, diagonal)
+            if best is None or candidate[0] > best[0]:
+                best = candidate
+        if best is None:
+            return float(reference_center), float(source_center), 0.0
+        quality, shift, valid, diagonal = best
+        valid_reference = np.flatnonzero(valid)
+        boundary_in_diagonal = _confirmed_boundary_index(
+            diagonal, entering, minimum_similarity,
+            confirmation_frames=max(2, round(comparison_fps * .08)))
+        if boundary_in_diagonal is None:
+            return float(reference_center), float(source_center), quality
+        boundary_in_diagonal = min(
+            boundary_in_diagonal, len(valid_reference) - 1)
+        reference_index = int(valid_reference[boundary_in_diagonal])
+        source_index = reference_index + shift
+        reference_seconds = reference_start + reference_index / comparison_fps
+        source_seconds = source_start + source_index / comparison_fps
+        # Return actual media frame boundaries, not the temporary comparison
+        # cadence used by the low-resolution refinement windows.
+        reference_seconds = (
+            round(reference_seconds * reference_timing.fps) /
+            reference_timing.fps)
+        source_seconds = round(source_seconds * source_timing.fps) / source_timing.fps
+        return (
+            reference_seconds,
+            source_seconds,
+            quality,
+        )
+
+    def refine_segments(self, reference, coarse_segments,
+                        radius_seconds=1.25, minimum_similarity=.78):
+        """Refine only matched segment edges and keep a gap-complete timeline."""
+        coarse = list(coarse_segments)
+        if not coarse:
+            return []
+        timing = probe_video_timing(reference)
+        source_timing = probe_video_timing(self.source)
+        refined = []
+        total_edges = sum(2 for item in coarse if item.matched)
+        completed_edges = 0
+        for item in coarse:
+            if self.stop_cb and self.stop_cb():
+                return []
+            if not item.matched:
+                refined.append(item)
+                continue
+            start_reference, start_source, start_quality = self.refine_boundary(
+                reference, item.reference_start, item.source_start,
+                entering=True, radius_seconds=radius_seconds,
+                minimum_similarity=minimum_similarity)
+            completed_edges += 1
+            if self.progress_cb:
+                self.progress_cb({
+                    "stage": "refine", "edges": completed_edges,
+                    "total_edges": total_edges,
+                })
+            end_reference, end_source, end_quality = self.refine_boundary(
+                reference, item.reference_end, item.source_end,
+                entering=False, radius_seconds=radius_seconds,
+                minimum_similarity=minimum_similarity)
+            completed_edges += 1
+            if self.progress_cb:
+                self.progress_cb({
+                    "stage": "refine", "edges": completed_edges,
+                    "total_edges": total_edges,
+                })
+            if end_reference <= start_reference or end_source <= start_source:
+                refined.append(item)
+                continue
+            refined.append(ReconstructionSegment(
+                start_reference, end_reference, start_source, end_source,
+                min(1.0, max(item.confidence,
+                             (start_quality + end_quality) / 2.0)), True))
+
+        # Every pair shares one reference boundary. Resolve tiny discrepancies
+        # once so the final edit has neither overlaps nor missing duration.
+        boundaries = [0.0]
+        for left, right in zip(refined, refined[1:]):
+            if left.matched and not right.matched:
+                boundary = left.reference_end
+            elif right.matched and not left.matched:
+                boundary = right.reference_start
+            elif left.matched and right.matched:
+                boundary = (left.reference_end + right.reference_start) / 2.0
+            else:
+                boundary = (left.reference_end + right.reference_start) / 2.0
+            boundaries.append(max(boundaries[-1], min(timing.duration, boundary)))
+        boundaries.append(timing.duration)
+
+        complete = []
+        for index, item in enumerate(refined):
+            start, end = boundaries[index], boundaries[index + 1]
+            if end <= start:
+                continue
+            source_start = item.source_start
+            source_end = item.source_end
+            if item.matched:
+                # Preserve the refined source cadence when a shared boundary
+                # moved by a fraction of a frame during reconciliation.
+                source_start += start - item.reference_start
+                source_end += end - item.reference_end
+                source_start = round(
+                    source_start * source_timing.fps) / source_timing.fps
+                source_end = round(
+                    source_end * source_timing.fps) / source_timing.fps
+            complete.append(ReconstructionSegment(
+                start, end, source_start, source_end,
+                item.confidence, item.matched))
+        return complete
+
+    @staticmethod
+    def matches_to_segments(matches, interval_seconds=1.0,
+                            minimum_similarity=0.78):
+        """Convert coarse matches into found ranges and black-fill gaps."""
+        if not matches:
+            return []
+        interval = max(0.05, float(interval_seconds))
+        segments = []
+        current = [matches[0]]
+
+        def compatible(previous, match):
+            if previous.similarity < minimum_similarity or match.similarity < minimum_similarity:
+                return (previous.similarity < minimum_similarity and
+                        match.similarity < minimum_similarity)
+            reference_delta = match.reference_seconds - previous.reference_seconds
+            source_delta = match.source_seconds - previous.source_seconds
+            return abs(source_delta - reference_delta) <= max(1.5, interval * 1.75)
+
+        def finish(group):
+            found = all(item.similarity >= minimum_similarity for item in group)
+            confidence = float(np.median([item.similarity for item in group]))
+            return ReconstructionSegment(
+                reference_start=group[0].reference_seconds,
+                reference_end=group[-1].reference_seconds + interval,
+                source_start=group[0].source_seconds if found else None,
+                source_end=(group[-1].source_seconds + interval) if found else None,
+                confidence=confidence,
+                matched=found)
+
+        for match in matches[1:]:
+            if compatible(current[-1], match):
+                current.append(match)
+            else:
+                segments.append(finish(current))
+                current = [match]
+        segments.append(finish(current))
+        return segments
+
+    @staticmethod
+    def source_frames_for_output(source_start_frame, source_fps,
+                                 output_frame_count, output_fps):
+        """Map an output timeline to real source frames without interpolation.
+
+        Repeated indices are intentional when a 23.976 fps source must occupy
+        a 30 fps reference timeline. No synthetic in-between image is created.
+        Fraction arithmetic prevents drift across long reconstructed edits.
+        """
+        source_rate = Fraction(str(source_fps))
+        output_rate = Fraction(str(output_fps))
+        if source_rate <= 0 or output_rate <= 0:
+            raise ValueError("Frame rates must be positive")
+        start = int(source_start_frame)
+        count = max(0, int(output_frame_count))
+        ratio = source_rate / output_rate
+        return [start + int(index * ratio + Fraction(1, 2))
+                for index in range(count)]
+
+    def export_reconstruction(self, reference, segments, output,
+                              accelerator="cpu"):
+        """Render a gap-complete reconstruction using no frame interpolation."""
+        items = list(segments)
+        if not items:
+            raise ValueError("At least one reconstruction segment is required")
+        reference_timing = probe_video_timing(reference)
+        if reference_timing.width <= 0 or reference_timing.height <= 0:
+            raise RuntimeError("The reference video resolution is unavailable")
+        destination = Path(output).resolve()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_name(
+            f".{destination.stem}.{hashlib.sha256(os.urandom(16)).hexdigest()[:12]}.part"
+            f"{destination.suffix or '.mp4'}")
+        encoder = {
+            "nvidia": "h264_nvenc", "amd": "h264_amf",
+            "intel": "h264_qsv", "apple": "h264_videotoolbox",
+        }.get(str(accelerator).lower(), "libx264")
+        width, height = reference_timing.width, reference_timing.height
+        fps = reference_timing.fps
+        filters, labels = [], []
+        for index, item in enumerate(items):
+            duration = max(0.0, item.reference_end - item.reference_start)
+            label = f"v{index}"
+            labels.append(f"[{label}]")
+            if item.matched:
+                source_duration = max(
+                    1e-9, float(item.source_end) - float(item.source_start))
+                time_scale = duration / source_duration
+                filters.append(
+                    f"[0:v]trim=start={item.source_start:.9f}:end={item.source_end:.9f},"
+                    f"setpts={time_scale:.12f}*(PTS-STARTPTS),"
+                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+                    f"fps={fps:.12f},"
+                    f"tpad=stop_mode=clone:stop_duration={duration:.9f},"
+                    f"trim=duration={duration:.9f},setpts=PTS-STARTPTS[{label}]"
+                )
+            else:
+                filters.append(
+                    f"color=c=black:s={width}x{height}:r={fps:.12f}:"
+                    f"d={duration:.9f}[{label}]"
+                )
+        filters.append(
+            "".join(labels) +
+            f"concat=n={len(labels)}:v=1:a=0,"
+            f"trim=duration={reference_timing.duration:.9f},"
+            "setpts=PTS-STARTPTS[vout]")
+        command = [
+            ffmpeg_path(), "-y", "-v", "error", "-i", self.source,
+            "-i", str(reference), "-filter_complex", ";".join(filters),
+            "-map", "[vout]",
+        ]
+        if reference_timing.has_audio:
+            # The edit is authoritative: preserve every one of its audio
+            # tracks, their order and metadata, including over black gaps.
+            command += ["-map", "1:a?", "-c:a", "copy", "-map_metadata", "1"]
+        command += [
+            "-c:v", encoder, "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart", "-shortest",
+            "-progress", "pipe:1", "-nostats", str(temporary),
+        ]
+        try:
+            creationflags = CREATE_NO_WINDOW
+            if os.name == "nt":
+                creationflags |= 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
+            process = subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, env=external_process_env(),
+                creationflags=creationflags)
+            register_child_process(process)
+            output_lines = []
+            try:
+                while True:
+                    if self.stop_cb and self.stop_cb():
+                        process.terminate()
+                        process.wait(timeout=3)
+                        return None
+                    raw = process.stdout.readline()
+                    if not raw:
+                        if process.poll() is not None:
+                            break
+                        time.sleep(.01)
+                        continue
+                    line = raw.decode(errors="replace").strip()
+                    if line.startswith(("out_time_ms=", "out_time_us=")):
+                        try:
+                            seconds = int(line.split("=", 1)[1]) / 1_000_000
+                        except (ValueError, IndexError):
+                            continue
+                        if self.progress_cb:
+                            self.progress_cb({
+                                "stage": "render", "seconds": seconds,
+                                "duration": reference_timing.duration,
+                            })
+                    elif line and not line.startswith((
+                            "frame=", "fps=", "stream_", "bitrate=",
+                            "total_size=", "out_time=", "dup_frames=",
+                            "drop_frames=", "speed=", "progress=")):
+                        output_lines.append(line)
+                        output_lines = output_lines[-80:]
+                return_code = process.wait()
+            finally:
+                unregister_child_process(process)
+                try:
+                    process.stdout.close()
+                except Exception:
+                    pass
+            if return_code:
+                if self.stop_cb and self.stop_cb():
+                    return None
+                raise RuntimeError(
+                    "\n".join(output_lines).strip() or
+                    "FFmpeg could not export the reconstruction")
+            if self.progress_cb:
+                self.progress_cb({
+                    "stage": "render", "seconds": reference_timing.duration,
+                    "duration": reference_timing.duration,
+                    "complete": True,
+                })
+            os.replace(temporary, destination)
+            return str(destination)
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def export_comparison_proxy(self, reference, output):
+        """Create a small, silent proxy while preserving media timestamps."""
+        destination = Path(output).resolve()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_name(
+            f".{destination.stem}.{hashlib.sha256(os.urandom(16)).hexdigest()[:12]}.part.mp4")
+        command = [
+            ffmpeg_path(), "-y", "-v", "error", "-i", str(reference),
+            "-map", "0:v:0", "-map", "0:a?", "-sn", "-dn",
+            "-vf", ("scale=640:360:force_original_aspect_ratio=decrease:"
+                    "force_divisible_by=2"),
+            "-fps_mode", "passthrough", "-c:v", "libx264",
+            "-preset", "veryfast", "-crf", "24", "-g", "24",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart",
+            str(temporary),
+        ]
+        try:
+            result = run_hidden_cancelable(
+                command, stop_cb=self.stop_cb, capture_output=True,
+                low_priority=True)
+            if result.returncode:
+                if self.stop_cb and self.stop_cb():
+                    return None
+                message = (result.stderr or b"").decode(
+                    errors="replace").strip()
+                raise RuntimeError(
+                    message or "FFmpeg could not create the comparison proxy")
+            os.replace(temporary, destination)
+            return str(destination)
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    def write_probe_report(path, matches):
+        payload = {"matches": [asdict(match) for match in matches]}
+        Path(path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+

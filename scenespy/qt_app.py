@@ -18,6 +18,7 @@ import traceback
 import urllib.parse
 import urllib.request
 import uuid
+from dataclasses import asdict
 from bisect import bisect_right
 from collections import OrderedDict
 from pathlib import Path
@@ -54,6 +55,10 @@ from .face_engine import FaceDetectionEngine, draw_face_marker
 from .audio_engine import AudioDetectionEngine
 from .frame_map import FrameMap, create_analysis_proxy, create_playback_proxy
 from .scene_engine import SceneEngine
+from .reconstruction_engine import (ReconstructionEngine,
+                                    ReconstructionSegment,
+                                    probe_video_timing)
+from .reconstruction_audio import AudioReconstructionEngine
 from .shared import (ACCEL_OPTIONS, ACCENT, ALLOWED_VIDEO_EXTENSIONS, BG_CARD, BG_MAIN,
                      BG_PANEL, BORDER_SOFT2, CACHE_PROFILE, DANGER, MODE_ACCEL_COMPAT,
                      PROFILES, SUCCESS,
@@ -82,7 +87,21 @@ MODE_TOOLTIPS = {
     "audio": "Finds contextual audio activity and selects those regions for export.",
     "interval": "Splits the video into equal-length clips using the seconds value below.",
     "faces": "Scans video frames for human faces and saves the best facial images.",
+    "reconstruction": "Rebuilds an edited video using source-quality frames.",
+    "search": "Searches a video for an image, scene, or face.",
 }
+
+
+def media_visual_path(media):
+    """Media used by the player/thumbnails without replacing the base source."""
+    if media and getattr(media, "mode", "") == "reconstruction":
+        preview = str(getattr(media, "reconstruction_preview_path", "") or "")
+        reference = str(getattr(media, "reconstruction_reference_path", "") or "")
+        if preview and os.path.isfile(preview):
+            return preview
+        if reference and os.path.isfile(reference):
+            return reference
+    return media.path if media else ""
 
 SCENE_THUMBNAIL_SIZE = QSize(72, 42)
 FACE_THUMBNAIL_SIZE = QSize(72, 42)
@@ -770,6 +789,94 @@ class SoftwareVideoWidget(QLabel):
     def contextMenuEvent(self, event):
         self.rightClicked.emit(QPointF(event.pos()))
         event.accept()
+
+
+class TargetComparisonOverlay(QFrame):
+    """Draggable, sink-backed Target preview confined to the video viewport."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("targetComparison")
+        self._sink = QVideoSink(self)
+        self._pixmap = None
+        self._drag_offset = None
+        self.setFixedSize(260, 166)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(0)
+        self.title = QLabel("TARGET")
+        self.title.setObjectName("targetComparisonTitle")
+        self.title.setFixedHeight(20)
+        self.title.setContentsMargins(6, 0, 0, 0)
+        self.image = QLabel()
+        self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image.setStyleSheet("background:#000000; border:0;")
+        for child in (self.title, self.image):
+            child.setAttribute(
+                Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.title)
+        layout.addWidget(self.image, 1)
+        self._sink.videoFrameChanged.connect(self._show_frame)
+        self.hide()
+
+    def videoSink(self):
+        return self._sink
+
+    def _show_frame(self, frame):
+        image = frame.toImage()
+        if image.isNull():
+            return
+        self._pixmap = QPixmap.fromImage(image)
+        self._fit_frame()
+
+    def _fit_frame(self):
+        if self._pixmap and not self._pixmap.isNull():
+            self.image.setPixmap(self._pixmap.scaled(
+                self.image.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_frame()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.position().toPoint()
+            self.raise_()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and self.parentWidget():
+            target = self.mapToParent(event.position().toPoint()) - self._drag_offset
+            self.move(self._bounded_position(target))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+    def _bounded_position(self, point):
+        parent = self.parentWidget()
+        if not parent:
+            return point
+        margin = 10
+        return QPoint(
+            max(margin, min(point.x(), parent.width() - self.width() - margin)),
+            max(margin, min(point.y(), parent.height() - self.height() - margin)))
+
+    def clamp_to_parent(self, initial=False):
+        parent = self.parentWidget()
+        if not parent:
+            return
+        if initial or self.pos() == QPoint(0, 0):
+            self.move(max(10, parent.width() - self.width() - 14), 14)
+        else:
+            self.move(self._bounded_position(self.pos()))
+        self.raise_()
 
 
 def use_software_video_output():
@@ -1588,6 +1695,7 @@ class UpdateDownloadTask(QThread):
 class Task(QThread):
     progress = Signal(float, str)
     metrics = Signal(object, object)
+    pipeline_status = Signal(object)
     preview = Signal(object, float)
     face_found = Signal(object, object)
     segments_found = Signal(object, object)
@@ -2861,7 +2969,7 @@ class TimelineView(QGraphicsView):
         """Decode tiny timeline thumbnails once and reuse them across rebuilds."""
         if not self.media or not frames:
             return {}
-        path = os.path.abspath(self.media.path)
+        path = os.path.abspath(media_visual_path(self.media))
         token = self._thumbnail_file_token(path)
         keys = {int(frame): (*token, int(frame)) for frame in frames}
         missing = [int(frame) for frame in frames
@@ -2967,7 +3075,7 @@ class TimelineView(QGraphicsView):
         if not self.media:
             return None
         start = clip_preview_frame(start_frame, end_frame)
-        path = os.path.abspath(self.media.path)
+        path = os.path.abspath(media_visual_path(self.media))
         key = (*self._thumbnail_file_token(path), start)
         if key not in self._clip_thumbnail_cache:
             self._clip_thumbnails([start], {start: end_frame})
@@ -3305,10 +3413,20 @@ class TimelineView(QGraphicsView):
         segment_height = 57
         for start, end, index, _display_start in rendered_layout:
             segment_enabled = index not in self.media.excluded_segments
+            reconstruction_info = (
+                self.media.reconstruction_segments[index - 1]
+                if (self.media.mode == "reconstruction" and
+                    index <= len(self.media.reconstruction_segments)) else None)
+            black_fill = bool(
+                reconstruction_info is not None and
+                not reconstruction_info.get("matched", False))
             x = self.x_for_frame(start)
             width = max(1, self.x_for_frame(end) - x)
             segment_noun = (
-                "Audio region" if self.media.mode == "audio" else "Scene")
+                "Audio region" if self.media.mode == "audio" else
+                "Black fill" if black_fill else
+                "Reconstructed clip" if self.media.mode == "reconstruction" else
+                "Scene")
             tooltip = (f"{segment_noun} {index} · "
                        f"{self.display_timecode(self.media.seconds_for_frame(start), self.media.duration)} – "
                        f"{self.display_timecode(self.media.seconds_for_frame(end), self.media.duration)}")
@@ -3318,7 +3436,8 @@ class TimelineView(QGraphicsView):
                 self._audio_visual_level(threshold_dbfs)
                 if threshold_dbfs is not None else None)
             segment = SceneSegmentItem(
-                (x, 35, width, segment_height), segment_colors[index - 1],
+                (x, 35, width, segment_height),
+                QColor("#090909") if black_fill else segment_colors[index - 1],
                 tooltip, self._audio_waveform(start, end, width), self,
                 waveform_threshold)
             segment.setFlag(
@@ -3352,7 +3471,7 @@ class TimelineView(QGraphicsView):
                     start, end, index, x, self, segment,
                     clip_thumbnails.get(clip_preview_frame(start, end)),
                     segment_enabled,
-                    segment_colors[index - 1])
+                    QColor("#090909") if black_fill else segment_colors[index - 1])
                 audio_indicator = self.media.mode == "audio"
                 if audio_indicator:
                     chip.hide()
@@ -4319,6 +4438,8 @@ class ScenespyApp(QMainWindow):
             if (watched is self.video_backdrop and
                     event.type() in (QEvent.Type.Move, QEvent.Type.Resize)):
                 self._position_media_info()
+                if hasattr(self, "target_comparison"):
+                    self.target_comparison.clamp_to_parent()
             self._schedule_media_info_position()
         if hasattr(self, "github_button") and watched is self.github_button:
             if event.type() == QEvent.Type.Enter:
@@ -4486,6 +4607,11 @@ class ScenespyApp(QMainWindow):
         self.audio.setMuted(False)
         self.player = QMediaPlayer(self)
         self.player.setAudioOutput(self.audio)
+        self.target_audio = QAudioOutput(self)
+        self.target_audio.setVolume(.35)
+        self.target_audio.setMuted(False)
+        self.target_player = QMediaPlayer(self)
+        self.target_player.setAudioOutput(self.target_audio)
         self._software_video_output = use_software_video_output()
         self.video = (SoftwareVideoWidget() if self._software_video_output
                       else FaceMarkerVideoWidget())
@@ -4615,6 +4741,8 @@ class ScenespyApp(QMainWindow):
         self.processing_preview.hide()
         backdrop_layout.addWidget(self.processing_preview)
         self.viewer_stack = backdrop_layout
+        self.target_comparison = TargetComparisonOverlay(self.video_backdrop)
+        self.target_player.setVideoOutput(self.target_comparison.videoSink())
         self._processing_preview_active = False
         view_layout.addWidget(self.video_backdrop, 1)
         self.back_button = QToolButton()
@@ -4670,8 +4798,26 @@ class ScenespyApp(QMainWindow):
         self.volume_slider.setToolTip("Volume")
         self.volume_slider.valueChanged.connect(self._set_volume)
         self.audio.volumeChanged.connect(self._sync_volume_slider)
+        self.target_volume_slider = QSlider(Qt.Orientation.Vertical)
+        self.target_volume_slider.setObjectName("targetVolumeSlider")
+        self.target_volume_slider.setRange(0, 100)
+        self.target_volume_slider.setPageStep(10)
+        self.target_volume_slider.setValue(
+            round(self.target_audio.volume() * 100))
+        self.target_volume_slider.setFixedSize(32, 130)
+        self.target_volume_slider.setToolTip("Target volume")
+        self.target_volume_slider.valueChanged.connect(
+            lambda value: self.target_audio.setVolume(
+                max(0, min(100, int(value))) / 100))
+        self.target_volume_slider.hide()
+        self.volume_controls = QWidget()
+        volume_controls_layout = QHBoxLayout(self.volume_controls)
+        volume_controls_layout.setContentsMargins(0, 0, 0, 0)
+        volume_controls_layout.setSpacing(2)
+        volume_controls_layout.addWidget(self.volume_slider)
+        volume_controls_layout.addWidget(self.target_volume_slider)
         volume_action = QWidgetAction(self.volume_menu)
-        volume_action.setDefaultWidget(self.volume_slider)
+        volume_action.setDefaultWidget(self.volume_controls)
         self.volume_menu.addAction(volume_action)
         back.clicked.connect(lambda: self.relative_seek(-5000))
         previous.clicked.connect(lambda: self.jump_event(-1))
@@ -5113,6 +5259,8 @@ class ScenespyApp(QMainWindow):
         self.mode.addItem("Audio Detection", "audio")
         self.mode.addItem("Every Seconds", "interval")
         self.mode.addItem("Detect Faces", "faces")
+        self.mode.addItem("Reconstruction", "reconstruction")
+        self.mode.addItem("Search Engine", "search")
         for index in range(self.mode.count()):
             description = MODE_TOOLTIPS.get(self.mode.itemData(index), "")
             self.mode.setItemData(
@@ -5123,6 +5271,82 @@ class ScenespyApp(QMainWindow):
         for profile in PROFILES:
             self.sensitivity.addItem(profile, profile)
         self.sensitivity.setCurrentText("Normal")
+        # Action is one standard app combo in every mode.  Only its entries
+        # change; this keeps its geometry and styling identical everywhere.
+        self.search_action = FramedComboBox()
+        self.search_action.setObjectName("analysisField")
+        self.search_action.setProperty("protectLeftBorder", True)
+        self.search_action.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.search_action.addItem("Find Image in Video", "image")
+        self.search_action.addItem("Find Scene in Video", "scene")
+        self.search_action.addItem("Find Faces in Video", "faces")
+        self.search_file_button = QToolButton()
+        self.search_file_button.setObjectName("reconstructionFileButton")
+        self.search_file_button.setFixedSize(30, 30)
+        self.search_file_button.setIconSize(QSize(14, 14))
+        self.search_file_button.clicked.connect(self._choose_search_inputs)
+        self.search_action.currentIndexChanged.connect(
+            self._refresh_search_input_field)
+        self.search_action_field = QWidget()
+        self.search_action_field.setObjectName("analysisInlineField")
+        self.search_action_field.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        search_action_layout = QHBoxLayout(self.search_action_field)
+        search_action_layout.setContentsMargins(0, 0, 0, 0)
+        search_action_layout.setSpacing(4)
+        search_action_layout.addWidget(self.search_action, 1)
+        search_action_layout.addWidget(self.search_file_button)
+        self._refresh_search_input_field()
+
+        self.reconstruction_source = FramedComboBox()
+        self.reconstruction_source.setObjectName("analysisField")
+        self.reconstruction_source.setProperty("protectLeftBorder", True)
+        self.reconstruction_source.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.reconstruction_source.addItem("No source selected", "")
+        self.reconstruction_source_button = QToolButton()
+        self.reconstruction_source_button.setObjectName(
+            "reconstructionFileButton")
+        self.reconstruction_source_button.setFixedSize(30, 30)
+        self.reconstruction_source_button.setIconSize(QSize(14, 14))
+        self.reconstruction_source_button.clicked.connect(
+            self._choose_reconstruction_source)
+        self.reconstruction_source_field = QWidget()
+        self.reconstruction_source_field.setObjectName("analysisInlineField")
+        self.reconstruction_source_field.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        source_layout = QHBoxLayout(self.reconstruction_source_field)
+        source_layout.setContentsMargins(0, 0, 0, 0)
+        source_layout.setSpacing(4)
+        source_layout.addWidget(self.reconstruction_source, 1)
+        source_layout.addWidget(self.reconstruction_source_button)
+
+        self.reconstruction_reference = FramedComboBox()
+        self.reconstruction_reference.setObjectName("analysisField")
+        self.reconstruction_reference.setProperty("protectLeftBorder", True)
+        self.reconstruction_reference.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.reconstruction_reference.addItem("No target video selected", "")
+        self.reconstruction_file_button = QToolButton()
+        self.reconstruction_file_button.setObjectName(
+            "reconstructionFileButton")
+        self.reconstruction_file_button.setFixedSize(30, 30)
+        self.reconstruction_file_button.setIconSize(QSize(14, 14))
+        self.reconstruction_file_button.clicked.connect(
+            self._choose_reconstruction_reference)
+        self.reconstruction_reference_field = QWidget()
+        self.reconstruction_reference_field.setObjectName(
+            "analysisInlineField")
+        self.reconstruction_reference_field.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        reference_layout = QHBoxLayout(self.reconstruction_reference_field)
+        reference_layout.setContentsMargins(0, 0, 0, 0)
+        reference_layout.setSpacing(4)
+        reference_layout.addWidget(self.reconstruction_reference, 1)
+        reference_layout.addWidget(
+            self.reconstruction_file_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._refresh_reconstruction_input_fields()
         self.interval = IntervalSpinBox()
         self.interval.setObjectName("analysisField")
         self.interval.setRange(1, 18000)
@@ -5147,6 +5371,9 @@ class ScenespyApp(QMainWindow):
         for value in ACCEL_OPTIONS:
             if value in self.available_accel: self.accel.addItem(value.upper(), value)
         return (("Mode", self.mode), ("Sensitivity", self.sensitivity),
+                ("Action", self.search_action_field),
+                ("Source", self.reconstruction_source_field),
+                ("Target Video", self.reconstruction_reference_field),
                 ("Interval", self.interval),
                 ("Threshold", self.audio_threshold),
                 ("Acceleration", self.accel))
@@ -5369,6 +5596,11 @@ class ScenespyApp(QMainWindow):
         QScrollArea#analysisScroll::corner {{ background:#292b2f; border:0; }}
         QComboBox, QSpinBox, QDoubleSpinBox {{ min-height:20px; background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #292c31, stop:1 #202226); color:#e5e7eb; border:1px solid #4a4e55; border-radius:7px; padding:6px 9px; selection-background-color:{ACCENT}; }}
         QComboBox#analysisField, QSpinBox#analysisField, QDoubleSpinBox#analysisField {{ margin-left:1px; }}
+        QWidget#analysisInlineField {{ background:transparent; border:0; }}
+        QToolButton#reconstructionFileButton {{ background:transparent; border:0; border-radius:4px; padding:0; }}
+        QToolButton#reconstructionFileButton:hover {{ background:#3a3f45; border:0; }}
+        QToolButton#reconstructionFileButton:pressed {{ background:#202328; }}
+        QToolButton#reconstructionFileButton:disabled {{ background:transparent; border:0; }}
         QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{ border-color:#69717c; background:#2d3136; }}
         QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border-color:#ffffff; }}
         QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{ color:#5d626a; border-color:#34373c; background:#292b2f; }}
@@ -5477,6 +5709,14 @@ class ScenespyApp(QMainWindow):
         QSlider#volumeSlider::add-page:vertical {{ background:#d25a65; border:0; border-radius:2px; }}
         QSlider#volumeSlider::handle:vertical {{ background:#e5edf6; border:0; width:14px; height:14px; margin:0 -5px; border-radius:7px; }}
         QSlider#volumeSlider::handle:vertical:hover {{ background:white; border:0; }}
+        QSlider#targetVolumeSlider {{ background:transparent; border:0; padding:5px 0; }}
+        QSlider#targetVolumeSlider::groove:vertical {{ width:4px; background:#565b63; border:0; border-radius:2px; }}
+        QSlider#targetVolumeSlider::sub-page:vertical {{ background:#565b63; border:0; border-radius:2px; }}
+        QSlider#targetVolumeSlider::add-page:vertical {{ background:#e28a3b; border:0; border-radius:2px; }}
+        QSlider#targetVolumeSlider::handle:vertical {{ background:#f7d0aa; border:0; width:14px; height:14px; margin:0 -5px; border-radius:7px; }}
+        QSlider#targetVolumeSlider::handle:vertical:hover {{ background:#ffe4ca; border:0; }}
+        QFrame#targetComparison {{ background:#17191c; border:1px solid #e28a3b; border-radius:7px; }}
+        QLabel#targetComparisonTitle {{ color:#f0a45f; background:#24272b; border:0; font-size:9px; font-weight:700; }}
         QFrame#transportGroup QLineEdit#editableTimecode, QFrame#transportGroup QLineEdit#timecode {{ background:transparent; color:#f3f4f6; border:0; border-radius:0; padding:5px 4px; font-weight:700; }}
         QFrame#transportGroup QLineEdit#editableTimecode:hover, QFrame#transportGroup QLineEdit#editableTimecode:focus {{ background:#2d3136; color:white; border:1px solid #69717c; border-radius:7px; padding:4px 8px; }}
         QFrame#transportGroup QLineEdit#editableTimecode:disabled, QFrame#transportGroup QLineEdit#timecode:disabled {{ background:transparent; color:#5d626a; border:0; }}
@@ -5521,20 +5761,29 @@ class ScenespyApp(QMainWindow):
             return
         paths, _ = QFileDialog.getOpenFileNames(self, "Import videos", "",
             "Video files (*.mp4 *.mkv *.mov *.avi *.webm *.m4v)")
+        self._import_video_paths(paths)
+
+    def _import_video_paths(self, paths, mode=""):
+        """Run every video entry point through the canonical import path."""
+        imported = []
         for path in paths:
             if Path(path).suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS: continue
             try: media = probe_media(path)
             except Exception as error:
                 QMessageBox.warning(self, "Could not import video", f"{path}\n\n{error}")
                 continue
+            if mode:
+                media.mode = mode
             self.project.media.append(media)
             item = QListWidgetItem(Path(path).name)
             item.setToolTip(path)
             self.media_list.addItem(item)
+            imported.append(media)
         self._refresh_media_item_states()
         if self.media_list.count() and self.media_list.currentRow() < 0:
             self.media_list.setCurrentRow(0)
         self._update_batch_availability()
+        return imported
 
     def _show_media_context_menu(self, position):
         if self.task:
@@ -5640,6 +5889,8 @@ class ScenespyApp(QMainWindow):
             self._restore_selected_media_progress()
 
         self._update_batch_availability()
+        self._refresh_reconstruction_input_fields()
+        self._refresh_search_input_field()
         self._refresh_action_button()
         self.statusBar().showMessage(
             f"Removed from list · {removed_name} (the original file was not deleted)", 5000)
@@ -5667,6 +5918,8 @@ class ScenespyApp(QMainWindow):
 
         self.player.stop()
         self.player.setSource(QUrl())
+        self.target_player.stop()
+        self.target_player.setSource(QUrl())
         self._release_frame_decoder()
         self.video.hide()
         for media in list(self.project.media):
@@ -5674,6 +5927,8 @@ class ScenespyApp(QMainWindow):
         self.project.media.clear()
         self.current_media = None
         self.media_list.clear()
+        self._refresh_reconstruction_input_fields()
+        self._refresh_search_input_field()
         self.timeline.set_media(None)
         self.show_cut(None)
         self.seek.setRange(0, 0)
@@ -5790,23 +6045,27 @@ class ScenespyApp(QMainWindow):
             else "Automatic queue disabled", 4000)
 
     def _set_audio_mode_queue_enabled(self, enabled):
-        """Audio Detection is intentionally unavailable to automatic queues."""
-        audio_index = self.mode.findData("audio")
-        if audio_index < 0:
-            return
-        item = self.mode.model().item(audio_index)
-        if item is not None:
-            item.setEnabled(bool(enabled))
-        # Native popup delegates do not consistently honor the QSS
-        # ``item:disabled`` selector (notably on Windows).  Store the colors
-        # on the model item as well so the locked state remains unmistakable
-        # on every platform/theme.
-        self.mode.setItemData(
-            audio_index, None if enabled else QColor("#50545b"),
-            Qt.ItemDataRole.ForegroundRole)
-        self.mode.setItemData(
-            audio_index, None, Qt.ItemDataRole.BackgroundRole)
-        if not enabled and self.mode.currentData() == "audio":
+        """Disable modes that require interactive inputs during queues."""
+        unavailable_modes = ("audio", "reconstruction", "search")
+        for mode in unavailable_modes:
+            try:
+                index = self.mode.findData(mode)
+            except (ValueError, KeyError):
+                index = -1
+            if index < 0:
+                continue
+            item = self.mode.model().item(index)
+            if item is not None:
+                item.setEnabled(bool(enabled))
+            # Native popup delegates do not consistently honor the QSS
+            # ``item:disabled`` selector (notably on Windows).  Store the
+            # foreground on the model item for every platform/theme.
+            self.mode.setItemData(
+                index, None if enabled else QColor("#50545b"),
+                Qt.ItemDataRole.ForegroundRole)
+            self.mode.setItemData(
+                index, None, Qt.ItemDataRole.BackgroundRole)
+        if not enabled and self.mode.currentData() in unavailable_modes:
             scene_index = self.mode.findData("scene")
             if scene_index >= 0:
                 self.mode.setCurrentIndex(scene_index)
@@ -5842,17 +6101,38 @@ class ScenespyApp(QMainWindow):
 
     def _mode_changed(self):
         mode = self.mode.currentData()
-        if self.batch_mode and mode == "audio":
+        reconstruction = mode == "reconstruction"
+        search = mode == "search"
+        if self.batch_mode and mode in ("audio", "reconstruction", "search"):
             self._set_audio_mode_queue_enabled(False)
             self.statusBar().showMessage(
-                "Audio Detection is unavailable for automatic queues", 5000)
+                f"{self.mode.currentText()} is unavailable for automatic queues",
+                5000)
             return
         self.mode.setToolTip(MODE_TOOLTIPS.get(mode, ""))
         show_interval = mode == "interval"
+        self.search_action_field.setVisible(search)
+        self.analysis_field_labels["Action"].setVisible(search)
+        self.reconstruction_source_field.setVisible(reconstruction)
+        self.analysis_field_labels["Source"].setVisible(reconstruction)
+        self.reconstruction_reference_field.setVisible(reconstruction)
+        self.analysis_field_labels["Target Video"].setVisible(reconstruction)
+        self._refresh_reconstruction_input_fields()
+        self._refresh_search_input_field()
+        self.reconstruction_source_button.setEnabled(
+            reconstruction and self.current_media is None and not self.task)
+        self.reconstruction_file_button.setEnabled(
+            reconstruction and self.current_media is not None and not self.task)
+        self.search_file_button.setEnabled(
+            search and self.current_media is not None and not self.task)
+        self.sensitivity.setVisible(not (reconstruction or search))
+        self.analysis_field_labels["Sensitivity"].setVisible(
+            not (reconstruction or search))
         self.interval.setVisible(show_interval)
         self.analysis_field_labels["Interval"].setVisible(show_interval)
         self.interval.setEnabled(show_interval)
-        self.sensitivity.setEnabled(mode != "interval")
+        self.sensitivity.setEnabled(
+            mode not in ("interval", "reconstruction", "search"))
         auto_index = self.sensitivity.findData("Auto")
         custom_index = self.sensitivity.findData("Custom")
         if mode == "faces":
@@ -5878,6 +6158,17 @@ class ScenespyApp(QMainWindow):
         self._sync_custom_threshold_visibility()
         self._sync_acceleration_options(mode)
         if self.current_media and self.current_media.mode != mode:
+            if self.current_media.mode == "reconstruction":
+                timing = self.current_media.reconstruction_source_timing
+                if timing:
+                    self.current_media.duration = float(timing["duration"])
+                    self.current_media.fps = float(timing["fps"])
+                    self.current_media.total_frames = int(timing["total_frames"])
+                    self.current_media.width = int(timing.get("width") or 0)
+                    self.current_media.height = int(timing.get("height") or 0)
+                    self.current_media.frame_times = []
+                    self.current_media.reconstruction_segments = []
+                    self.current_media.reconstruction_preview_path = ""
             self.current_media.mode = mode
             self.current_media.analyzed = False
             self.current_media.exported = False
@@ -5894,6 +6185,7 @@ class ScenespyApp(QMainWindow):
         self._update_sensitivity_tooltips()
         self._refresh_action_button()
         self._update_analysis_controls_access()
+        QTimer.singleShot(0, self._update_target_comparison)
 
     def _selected_sensitivity(self):
         return (self.sensitivity.currentData() or
@@ -5948,6 +6240,8 @@ class ScenespyApp(QMainWindow):
                 "High": "More permissive face selection.",
             },
             "interval": {},
+            "reconstruction": {},
+            "search": {},
         }
         descriptions = descriptions_by_mode.get(mode, {})
         media = self.current_media
@@ -5990,13 +6284,28 @@ class ScenespyApp(QMainWindow):
         editable = not locked
         mode = self.mode.currentData()
         self.mode.setEnabled(editable)
-        self.sensitivity.setEnabled(editable and mode != "interval")
+        self.sensitivity.setEnabled(
+            editable and mode not in ("interval", "reconstruction", "search"))
+        self.search_action.setEnabled(editable and mode == "search")
+        self.search_file_button.setEnabled(
+            editable and mode == "search" and self.current_media is not None)
+        self.reconstruction_source.setEnabled(
+            editable and mode == "reconstruction")
+        self.reconstruction_reference.setEnabled(
+            editable and mode == "reconstruction")
+        self.reconstruction_source_button.setEnabled(
+            editable and mode == "reconstruction" and
+            self.current_media is None)
+        self.reconstruction_file_button.setEnabled(
+            editable and mode == "reconstruction" and
+            self.current_media is not None)
         self.interval.setEnabled(editable and mode == "interval")
         self.audio_threshold.setEnabled(
             editable and mode == "audio" and
             self._selected_sensitivity() == "Custom")
         self.accel.setEnabled(editable)
-        for title in ("Mode", "Sensitivity", "Interval", "Threshold",
+        for title in ("Mode", "Sensitivity", "Action", "Source",
+                      "Target Video", "Interval", "Threshold",
                       "Acceleration"):
             label = self.analysis_field_labels.get(title)
             if label is not None:
@@ -6076,6 +6385,7 @@ class ScenespyApp(QMainWindow):
         self._live_transport_seconds = None
         self._live_transport_media_id = None
         self.player.setSource(QUrl.fromLocalFile(path))
+        QTimer.singleShot(0, self._update_target_comparison)
         if (self.current_media and
                 getattr(self.current_media, "mode", "") == "audio"):
             # Track discovery is asynchronous.  Prevent the backend's default
@@ -6083,7 +6393,58 @@ class ScenespyApp(QMainWindow):
             # one.
             self.player.setActiveAudioTrack(-1)
 
+    def _update_target_comparison(self):
+        if not hasattr(self, "target_comparison"):
+            return
+        media = self.current_media
+        proxy = str(getattr(
+            media, "reconstruction_target_proxy_path", "") or "") \
+            if media else ""
+        visible = bool(
+            media and media.mode == "reconstruction" and media.analyzed and
+            proxy and os.path.isfile(proxy) and
+            self.viewer_stack.currentWidget() is self.video and
+            not self._processing_preview_selected())
+        slider_was_visible = self.target_volume_slider.isVisible()
+        self.target_volume_slider.setVisible(visible)
+        if (slider_was_visible != visible and
+                hasattr(self, "volume_menu") and self.volume_menu.isVisible()):
+            self.volume_menu.hide()
+        if not visible:
+            self.target_player.pause()
+            self.target_comparison.hide()
+            return
+        url = QUrl.fromLocalFile(proxy)
+        if self.target_player.source() != url:
+            self.target_player.setSource(url)
+        self.target_player.setPosition(max(0, self.player.position()))
+        self.target_comparison.show()
+        self.target_comparison.clamp_to_parent(initial=True)
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.target_player.play()
+        else:
+            self.target_player.pause()
+
+    def _sync_target_comparison(self, master_ms, force=False):
+        if not (hasattr(self, "target_comparison") and
+                self.target_comparison.isVisible()):
+            return
+        master_ms = max(0, int(master_ms))
+        playing = (self.player.playbackState() ==
+                   QMediaPlayer.PlaybackState.PlayingState)
+        tolerance = 120 if playing and not force else 25
+        if abs(self.target_player.position() - master_ms) > tolerance:
+            self.target_player.setPosition(master_ms)
+        if playing:
+            if (self.target_player.playbackState() !=
+                    QMediaPlayer.PlaybackState.PlayingState):
+                self.target_player.play()
+        elif self.target_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.target_player.pause()
+
     def _playback_source(self, media):
+        if getattr(media, "mode", "") == "reconstruction":
+            return media_visual_path(media)
         proxy = self._playback_proxy_path(media)
         try:
             if (os.path.getsize(proxy) > 0 and
@@ -6247,6 +6608,11 @@ class ScenespyApp(QMainWindow):
             self.mode.setCurrentIndex(mode_index)
             self.mode.blockSignals(False)
         self._mode_changed()
+        action_index = self.search_action.findData(
+            getattr(self.current_media, "search_action", "image"))
+        if action_index >= 0:
+            self.search_action.setCurrentIndex(action_index)
+        self._refresh_reconstruction_input_fields()
         sensitivity = self.current_media.sensitivity
         if self.current_media.mode == "faces" and sensitivity == "Auto":
             sensitivity = "Normal"
@@ -6434,6 +6800,7 @@ class ScenespyApp(QMainWindow):
 
     def _update_play_button(self, state):
         playing = state == QMediaPlayer.PlaybackState.PlayingState
+        self._sync_target_comparison(self.player.position(), force=True)
         if playing:
             self._reset_frame_step_target()
             self._face_overlay_timer.start()
@@ -6741,6 +7108,21 @@ class ScenespyApp(QMainWindow):
                 detail += (
                     f"\nMinimum: {minimum:.1f} dBFS"
                     f"\nMaximum: {maximum:.1f} dBFS")
+        elif self.current_media.mode == "reconstruction":
+            info = (self.current_media.reconstruction_segments[index - 1]
+                    if index <= len(self.current_media.reconstruction_segments)
+                    else {})
+            if info:
+                if info.get("matched"):
+                    detail += (
+                        f"\nStatus: Reconstructed"
+                        f"\nSource: {self._player_timecode(float(info['source_start']), None)} – "
+                        f"{self._player_timecode(float(info['source_end']), None)}"
+                        f"\nConfidence: {float(info.get('confidence', 0)):.1%}")
+                else:
+                    detail += (
+                        "\nStatus: Black fill"
+                        "\nNo reliable source frames were found.")
         if include_analysis_details:
             detail += (
                 f"\nStatus: {status}\n"
@@ -7311,7 +7693,7 @@ class ScenespyApp(QMainWindow):
         self.player.setPosition(round(
             self.current_media.seconds_for_frame(frame_number) * 1000))
         ok, frame = False, None
-        cap = cv2.VideoCapture(self.current_media.path)
+        cap = cv2.VideoCapture(media_visual_path(self.current_media))
         try:
             cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, frame_number))
             ok, frame = cap.read()
@@ -7525,6 +7907,7 @@ class ScenespyApp(QMainWindow):
                 timeline_seconds, timeline_duration))
         self.duration_clock.setText(self._player_timecode(
             timeline_duration, timeline_duration))
+        self._sync_target_comparison(value)
         if (self.preview_armed and self.preview_end_ms is not None and
                 value >= self.preview_end_ms - 10):
             end = self.preview_end_ms
@@ -7656,6 +8039,9 @@ class ScenespyApp(QMainWindow):
         # media with the white in-progress state.
         self._batch_failed_media.discard(media.media_id)
         self._processing_preview_media = media
+        if hasattr(self, "target_comparison"):
+            self.target_player.pause()
+            self.target_comparison.hide()
         self.processing_media = media
         self._refresh_media_item_states()
         self._processing_restore_position = self.player.position()
@@ -7735,10 +8121,17 @@ class ScenespyApp(QMainWindow):
                 self.processing_preview.setText("Analyzing audio")
             return
         try:
-            rgb = image.convert("RGB")
-            qimage = QImage(
-                rgb.tobytes("raw", "RGB"), rgb.width, rgb.height,
-                rgb.width * 3, QImage.Format.Format_RGB888).copy()
+            if hasattr(image, "shape"):
+                rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+                height, width = rgb.shape[:2]
+                qimage = QImage(
+                    rgb.data, width, height, width * 3,
+                    QImage.Format.Format_RGB888).copy()
+            else:
+                rgb = image.convert("RGB")
+                qimage = QImage(
+                    rgb.tobytes("raw", "RGB"), rgb.width, rgb.height,
+                    rgb.width * 3, QImage.Format.Format_RGB888).copy()
             self.processing_preview.setText("")
             self.processing_preview.clear_face_marker()
             self.processing_preview.set_source_pixmap(QPixmap.fromImage(qimage))
@@ -7794,6 +8187,7 @@ class ScenespyApp(QMainWindow):
             self.task.preview_visible = False
         self.processing_preview.clear_source()
         self.processing_preview.hide()
+        QTimer.singleShot(0, self._update_target_comparison)
         if was_selected:
             self.viewer_stack.setCurrentWidget(self.video)
             self.video.show()
@@ -8508,7 +8902,9 @@ class ScenespyApp(QMainWindow):
             seconds = self.current_media.seconds_for_frame(event.frame)
             self.selection_title.setText("Cut marker")
             self.selection_detail.setText(
-                f"Frame {event.frame}\nSource: {event.source}")
+                f"Frame {event.frame}\nSource: {event.source}" +
+                (f"\nConfidence: {event.confidence:.1%}"
+                 if event.confidence is not None else ""))
             self._set_cut_time_editor(event)
             self.remove_button.setIcon(themed_icon("fa6s.trash"))
             self.remove_button.setToolTip("Remove marker")
@@ -9130,6 +9526,13 @@ class ScenespyApp(QMainWindow):
             self.process_batch()
             return
         mode = self.mode.currentData()
+        if mode in ("reconstruction", "search"):
+            input_error = self._analysis_input_error(mode)
+            if input_error:
+                self.statusBar().showMessage(input_error, 6000)
+                return
+            self._analyze_reconstruction()
+            return
         if mode == "faces" and not self._ensure_face_dependencies():
             return
         if mode == "audio" and not self._choose_audio_track(self.current_media):
@@ -9302,6 +9705,362 @@ class ScenespyApp(QMainWindow):
             "Analyzing video", preview_media=media,
             done_label="Video analyzed",
             minimum_preview_ms=(900 if mode == "interval" else 0))
+
+    def _choose_reconstruction_input(self, action):
+        start = os.path.dirname(self.current_media.path) if self.current_media else ""
+        if action == "image":
+            path, _selected = QFileDialog.getOpenFileName(
+                self, "Choose image to find", start,
+                "Images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)")
+        else:
+            path, _selected = QFileDialog.getOpenFileName(
+                self, "Choose target video to reconstruct", start,
+                "Videos (*.mp4 *.mkv *.mov *.avi *.webm *.m4v)")
+        return path
+
+    def _refresh_search_input_field(self, _index=None):
+        if not hasattr(self, "search_file_button"):
+            return
+        action = str(self.search_action.currentData() or "image")
+        inputs = getattr(self.current_media, "search_inputs", {}) \
+            if self.current_media else {}
+        paths = list(inputs.get(action, [])) if isinstance(inputs, dict) else []
+        valid = [path for path in paths if path and os.path.isfile(path)]
+        selected = bool(valid)
+        selected_icon = "fa6s.file-video" if action == "scene" else "fa6s.file-image"
+        self.search_file_button.setIcon(qta.icon(
+            selected_icon if selected else "fa6s.file",
+            color="#68b5f1" if selected else "#aab2bd"))
+        if selected:
+            names = ", ".join(Path(path).name for path in valid[:3])
+            remainder = len(valid) - 3
+            if remainder > 0:
+                names += f" (+{remainder})"
+            tooltip = f"{len(valid)} selected: {names}"
+        else:
+            tooltip = {
+                "image": "Choose one or more images to find",
+                "scene": "Choose one or more scenes to find",
+                "faces": "Choose one or more face images to find",
+            }.get(action, "Choose search files")
+        self.search_file_button.setToolTip(tooltip)
+        self._refresh_action_button()
+
+    def _choose_search_inputs(self):
+        media = self.current_media
+        if not media or self.task:
+            return []
+        action = str(self.search_action.currentData() or "image")
+        filters = {
+            "image": "Images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)",
+            "faces": "Face images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)",
+            "scene": ("Images and videos (*.png *.jpg *.jpeg *.bmp *.webp "
+                      "*.tif *.tiff *.mp4 *.mkv *.mov *.avi *.webm *.m4v)"),
+        }
+        existing = getattr(media, "search_inputs", {})
+        current = list(existing.get(action, [])) if isinstance(existing, dict) else []
+        start = os.path.dirname(current[0]) if current else os.path.dirname(media.path)
+        paths, _selected = QFileDialog.getOpenFileNames(
+            self, "Choose search files", start, filters[action])
+        if not paths:
+            return []
+        clean = list(dict.fromkeys(
+            os.path.normpath(path) for path in paths if os.path.isfile(path)))
+        if not isinstance(existing, dict):
+            existing = {}
+        media.search_inputs = {**existing, action: clean}
+        media.search_action = action
+        self._refresh_search_input_field()
+        self.statusBar().showMessage(
+            f"Search input · {len(clean)} file{'s' if len(clean) != 1 else ''}",
+            5000)
+        return clean
+
+    def _refresh_reconstruction_input_fields(self):
+        if not hasattr(self, "reconstruction_source"):
+            return
+        media = self.current_media
+        source = str((media.reconstruction_source_path or media.path)
+                     if media else "")
+        reference = str(getattr(
+            media, "reconstruction_reference_path", "") or "")
+
+        self.reconstruction_source.blockSignals(True)
+        self.reconstruction_source.clear()
+        self.reconstruction_source.addItem(
+            Path(source).name if source else "No source selected", source)
+        self.reconstruction_source.blockSignals(False)
+        source_selected = bool(source and os.path.isfile(source))
+        self.reconstruction_source_button.setIcon(qta.icon(
+            "fa6s.file-video" if source_selected else "fa6s.file",
+            color="#68b5f1" if source_selected else "#aab2bd"))
+        self.reconstruction_source_button.setToolTip(
+            f"Timeline source: {Path(source).name}\n{source}"
+            if source_selected else "Import the source video")
+
+        self.reconstruction_reference.blockSignals(True)
+        self.reconstruction_reference.clear()
+        self.reconstruction_reference.addItem(
+            Path(reference).name if reference else
+            "No target video selected", reference)
+        self.reconstruction_reference.blockSignals(False)
+        selected = bool(reference and os.path.isfile(reference))
+        self.reconstruction_file_button.setIcon(qta.icon(
+            "fa6s.file-video" if selected else "fa6s.file",
+            color="#68b5f1" if selected else "#aab2bd"))
+        self.reconstruction_file_button.setToolTip(
+            f"Target video: {Path(reference).name}\n{reference}"
+            if selected else "Choose the target video to reconstruct")
+        self.reconstruction_source.setToolTip(source)
+        self.reconstruction_reference.setToolTip(reference)
+        self._refresh_action_button()
+
+    def _choose_reconstruction_source(self):
+        """Import a source only when this timeline does not own media yet."""
+        if self.task or self.current_media:
+            return ""
+        source, _selected = QFileDialog.getOpenFileName(
+            self, "Import source video", "",
+            "Video files (*.mp4 *.mkv *.mov *.avi *.webm *.m4v)")
+        if not source:
+            return ""
+        imported = self._import_video_paths([source], mode="reconstruction")
+        self._refresh_reconstruction_input_fields()
+        return imported[0].path if imported else ""
+
+    def _choose_reconstruction_reference(self):
+        """Choose the target video while keeping the timeline video as source."""
+        media = self.current_media
+        if not media or self.task:
+            return ""
+        current = str(getattr(media, "reconstruction_reference_path", "") or "")
+        start = os.path.dirname(current or media.path)
+        reference, _selected = QFileDialog.getOpenFileName(
+            self, "Choose target video to reconstruct", start,
+            "Videos (*.mp4 *.mkv *.mov *.avi *.webm *.m4v)")
+        if not reference:
+            return ""
+        source = media.reconstruction_source_path or media.path
+        if os.path.abspath(reference) == os.path.abspath(source):
+            QMessageBox.warning(
+                self, "Invalid reconstruction input",
+                "Choose a target video different from the timeline video.")
+            return ""
+        media.reconstruction_reference_path = reference
+        self._refresh_reconstruction_input_fields()
+        self.statusBar().showMessage(
+            f"Target video · {Path(reference).name}", 5000)
+        return reference
+
+    def _analyze_reconstruction(self):
+        media = self.current_media
+        if not media or self.task:
+            return
+        search_mode = self.mode.currentData() == "search"
+        input_error = self._analysis_input_error(
+            "search" if search_mode else "reconstruction")
+        if input_error:
+            self.statusBar().showMessage(input_error, 6000)
+            return
+        action = (self.search_action.currentData() or "image") if search_mode else "video"
+        if search_mode and action != "image":
+            QMessageBox.information(
+                self, "Search Engine",
+                ("Find Scene in Video and Find Faces in Video are prepared "
+                 "in the interface and will be connected next."))
+            return
+        if search_mode:
+            selected_inputs = list(getattr(media, "search_inputs", {}).get(
+                action, []))
+            if not selected_inputs:
+                selected_inputs = self._choose_search_inputs()
+            reference = selected_inputs[0] if selected_inputs else ""
+        else:
+            reference = str(getattr(
+                media, "reconstruction_reference_path", "") or "")
+            if not reference or not os.path.isfile(reference):
+                reference = self._choose_reconstruction_reference()
+        if not reference:
+            self.statusBar().showMessage(
+                "Search cancelled" if search_mode else "Reconstruction cancelled",
+                4000)
+            return
+        source = media.reconstruction_source_path or media.path
+        if os.path.abspath(reference) == os.path.abspath(source):
+            QMessageBox.warning(
+                self, "Invalid reconstruction input",
+                "Choose a search file or target video different from the source video.")
+            return
+        media.mode = "search" if search_mode else "reconstruction"
+        media.search_action = action
+        media.reconstruction_source_path = source
+        media.reconstruction_reference_path = reference
+        media.reconstruction_preview_path = ""
+        media.reconstruction_segments = []
+        media.acceleration = self.accel.currentData() or "cpu"
+        media.analyzed = False
+        media.exported = False
+        source_timing = probe_video_timing(source)
+        target_timing = (None if search_mode else
+                         probe_video_timing(reference))
+        media.reconstruction_source_timing = asdict(source_timing)
+        cache = os.path.join(USER_DATA_DIR, "cache", media.media_id)
+        index_cache = os.path.join(
+            USER_DATA_DIR, "cache", "reconstruction-index")
+        os.makedirs(cache, exist_ok=True)
+        os.makedirs(index_cache, exist_ok=True)
+        self.player.pause()
+        self._set_progress_metrics(
+            0, 0, "search" if search_mode else "reconstruction",
+            stage="detected" if search_mode else None)
+
+        def progress(task, payload):
+            stage = payload.get("stage")
+            if stage == "index":
+                total = max(1, int(math.ceil(
+                    source_timing.duration / 1.0)))
+                current = min(total, int(payload.get("frames", 0)))
+                ratio = min(.35, current / total * .35)
+                label = "Indexing source"
+                task.pipeline_status.emit({
+                    "stage": "index", "current": current, "total": total})
+            elif stage == "index_cached":
+                current = max(0, int(payload.get("frames", 0)))
+                ratio, label = .35, "Source index loaded"
+                task.pipeline_status.emit({
+                    "stage": "index_cached", "current": current})
+            elif stage == "match":
+                total = max(1, int(math.ceil(
+                    target_timing.duration / 1.0))) if target_timing else 1
+                current = min(total, int(payload.get("frames", 0)))
+                ratio = .35 + .20 * current / total
+                label = "Matching target video"
+                task.pipeline_status.emit({
+                    "stage": "match", "current": current, "total": total})
+            elif stage == "refine":
+                total = max(1, int(payload.get("total_edges", 1)))
+                current = min(total, int(payload.get("edges", 0)))
+                ratio = .55 + .20 * current / total
+                label = "Refining cut boundaries"
+                task.pipeline_status.emit({
+                    "stage": "refine", "current": current, "total": total})
+            elif stage == "render":
+                duration = max(.001, float(payload.get("duration") or 0))
+                seconds = max(0.0, min(
+                    duration, float(payload.get("seconds") or 0)))
+                ratio = .82 + .10 * seconds / duration
+                label = "Rendering reconstruction"
+                task.pipeline_status.emit({
+                    "stage": "render", "seconds": seconds,
+                    "duration": duration,
+                })
+            else:
+                ratio, label = -1, "Analyzing reconstruction"
+            task.progress.emit(ratio, label)
+
+        def work(task):
+            # Reconstruction preview is observational only: it receives frames
+            # already decoded by the matching pipeline and is throttled so UI
+            # painting never causes additional video reads or competes with
+            # analysis throughput.
+            preview_adapter = PreviewAdapter(task)
+            last_preview_at = [0.0]
+
+            def publish_decoded_frame(frame, _stage, _seconds):
+                now = time.monotonic()
+                if (not preview_adapter.enabled or
+                        now - last_preview_at[0] < .20):
+                    return
+                last_preview_at[0] = now
+                task.preview.emit(frame.copy(), -1.0)
+
+            engine = ReconstructionEngine(
+                source, sample_interval=1.0, cache_dir=index_cache,
+                stop_cb=task.isInterruptionRequested,
+                progress_cb=lambda payload: progress(task, payload),
+                preview_cb=publish_decoded_frame,
+                preview_size=((640, 360) if not search_mode else None))
+            if action == "image":
+                task.progress.emit(.05, "Searching source frames")
+                match, decisive = engine.find_image(reference)
+                if task.isInterruptionRequested():
+                    return None
+                frame = max(1, min(
+                    media.total_frames - 1,
+                    round(match.source_seconds * media.fps)))
+                cut = CutEvent(
+                    frame=frame, source="image_search",
+                    confidence=match.similarity, original_frame=frame)
+                return ("search_image", {
+                    "match": asdict(match), "decisive": decisive,
+                    "reference": reference,
+                }, [cut], [], [])
+
+            reference_timing = target_timing
+            engine.build_index()
+            coarse_matches = engine.coarse_video_matches(reference)
+            coarse_segments = engine.matches_to_segments(coarse_matches)
+            segments = engine.refine_segments(reference, coarse_segments)
+            if task.isInterruptionRequested():
+                return None
+            audio_matches = []
+            try:
+                task.progress.emit(.77, "Matching audio tracks")
+                task.pipeline_status.emit({"stage": "audio"})
+                audio_engine = AudioReconstructionEngine(
+                    source, cache_dir=index_cache,
+                    stop_cb=task.isInterruptionRequested)
+                audio_matches = [asdict(item) for item in
+                                 audio_engine.match_tracks(reference)]
+                task.pipeline_status.emit({
+                    "stage": "audio", "current": len(audio_matches),
+                    "complete": True})
+            except Exception:
+                # Video reconstruction remains valid when either file has no
+                # usable audio stream or a decoder rejects one track.
+                audio_matches = []
+            preview = os.path.join(cache, "reconstruction_preview.mkv")
+            task.progress.emit(.82, "Rendering reconstruction")
+            task.pipeline_status.emit({
+                "stage": "render", "seconds": 0.0,
+                "duration": reference_timing.duration})
+            engine.export_reconstruction(
+                reference, segments, preview, media.acceleration)
+            if task.isInterruptionRequested():
+                return None
+            comparison_proxy = os.path.join(
+                cache, "target_comparison_proxy_v2.mp4")
+            task.progress.emit(.92, "Preparing target comparison")
+            task.pipeline_status.emit({"stage": "comparison"})
+            engine.export_comparison_proxy(reference, comparison_proxy)
+            if task.isInterruptionRequested():
+                return None
+            cuts = [CutEvent(
+                frame=max(1, min(reference_timing.total_frames - 1,
+                                 round(item.reference_end * reference_timing.fps))),
+                source="reconstruction", confidence=item.confidence)
+                for item in segments[:-1]]
+            task.pipeline_status.emit({
+                "stage": "segments",
+                "current": sum(bool(item.matched) for item in segments),
+                "total": len(segments),
+                "black": sum(not item.matched for item in segments),
+            })
+            return ("reconstruction_video", {
+                "segments": [asdict(item) for item in segments],
+                "audio_matches": audio_matches,
+                "reference_timing": asdict(reference_timing),
+                "preview": preview, "comparison_proxy": comparison_proxy,
+                "reference": reference,
+            }, cuts, [], [])
+
+        self.start_task(
+            work, lambda result, target=media:
+            self.analysis_finished(target, result),
+            "Searching video" if search_mode else "Analyzing reconstruction",
+            preview_media=media,
+            done_label=("Image found" if action == "image"
+                        else "Video reconstructed"))
 
     def _process_batch_item(self, task, media, edit_plan, output, mode,
                             sensitivity, interval, accel):
@@ -9551,6 +10310,11 @@ class ScenespyApp(QMainWindow):
                 5000)
             return
         mode = self.mode.currentData()
+        if mode in ("reconstruction", "search"):
+            self.statusBar().showMessage(
+                f"{self.mode.currentText()} is unavailable for automatic queues",
+                5000)
+            return
         if mode == "audio":
             self.statusBar().showMessage(
                 "Audio Detection is unavailable for automatic queues", 5000)
@@ -9725,6 +10489,27 @@ class ScenespyApp(QMainWindow):
     def analysis_finished(self, media, result):
         self._clear_edit_history(media)
         kind, events, cuts, excluded, removed = result
+        if kind == "reconstruction_video":
+            timing = events["reference_timing"]
+            media.duration = float(timing["duration"])
+            media.fps = float(timing["fps"])
+            media.total_frames = int(timing["total_frames"])
+            media.width = int(timing.get("width") or media.width)
+            media.height = int(timing.get("height") or media.height)
+            media.variable_frame_rate = False
+            media.frame_times = []
+            media.reconstruction_segments = list(events["segments"])
+            media.reconstruction_audio_matches = list(
+                events.get("audio_matches") or [])
+            media.reconstruction_preview_path = str(events["preview"])
+            media.reconstruction_target_proxy_path = str(
+                events.get("comparison_proxy") or "")
+            media.reconstruction_reference_path = str(events["reference"])
+        elif kind == "search_image":
+            media.reconstruction_segments = []
+            media.reconstruction_preview_path = ""
+            media.reconstruction_reference_path = str(events["reference"])
+            media.reconstruction_image_match = dict(events["match"])
         media.cuts = cuts
         media.normalize_cuts()
         media.excluded_segments = excluded
@@ -9742,11 +10527,15 @@ class ScenespyApp(QMainWindow):
         self._refresh_media_item_states()
         if self.current_media is media:
             self.timeline.rebuild()
+            if kind == "reconstruction_video":
+                self._set_player_source(media_visual_path(media))
             self._set_selection_available(True)
             self._refresh_action_button()
             self._update_analysis_controls_access()
         included_count = max(0, len(media.segments()) - len(set(excluded) | set(removed)))
-        label = f"{len(events)} faces" if kind == "faces" else f"{included_count} segments"
+        label = (f"{len(events)} faces" if kind == "faces" else
+                 "Image match found" if kind == "search_image" else
+                 f"{included_count} segments")
         self.statusBar().showMessage(f"Analysis complete · {label}", 8000)
 
     @staticmethod
@@ -9768,6 +10557,13 @@ class ScenespyApp(QMainWindow):
             self.project.output_folder = folder
             self.output_button.setToolTip(f"Output folder: {folder}")
         media = self.current_media
+        if media.mode == "search":
+            self.statusBar().showMessage(
+                "Search results are represented by timeline markers.", 5000)
+            return
+        if media.mode == "reconstruction":
+            self._export_reconstruction_result(folder, media)
+            return
         unavailable = set(media.excluded_segments) | set(media.removed_segments)
         numbered_segments = [
             (index, segment)
@@ -10028,6 +10824,48 @@ class ScenespyApp(QMainWindow):
                 self._face_export_progress_label(initial_total, initial_total)
                 if media.mode == "faces" else "Complete"))
 
+    def _export_reconstruction_result(self, folder, media):
+        unavailable = set(media.excluded_segments) | set(media.removed_segments)
+        segments = []
+        for index, item in enumerate(media.reconstruction_segments, 1):
+            segment = ReconstructionSegment(**item)
+            if index in unavailable and segment.matched:
+                segment = ReconstructionSegment(
+                    segment.reference_start, segment.reference_end,
+                    None, None, segment.confidence, False)
+            segments.append(segment)
+        if not segments:
+            self.statusBar().showMessage("No reconstruction result to export", 5000)
+            return
+        accel = self.accel.currentData() or media.acceleration or "cpu"
+        destination_folder = next_output_path(
+            folder, "reconstruction", "Normal", accel)
+        destination = os.path.join(destination_folder, "reconstructed.mkv")
+
+        def work(task):
+            os.makedirs(destination_folder, exist_ok=False)
+            complete = False
+            try:
+                engine = ReconstructionEngine(
+                    media.reconstruction_source_path or media.path,
+                    stop_cb=task.isInterruptionRequested)
+                result = engine.export_reconstruction(
+                    media.reconstruction_reference_path, segments,
+                    destination, accel)
+                if not result:
+                    return None
+                complete = True
+                return result, exported_path_size(result)
+            finally:
+                if not complete:
+                    remove_owned_directory(destination_folder, folder)
+
+        self.start_task(
+            work, lambda output, target=media:
+            self.export_finished(target, output),
+            "Exporting reconstruction", preview_media=media,
+            done_label="Reconstruction exported")
+
     def export_finished(self, media, output):
         saved_bytes = None
         if isinstance(output, tuple):
@@ -10103,6 +10941,7 @@ class ScenespyApp(QMainWindow):
         self.task = task
         task.progress.connect(self.task_progress)
         task.metrics.connect(self.task_metrics)
+        task.pipeline_status.connect(self._reconstruction_pipeline_status)
         task.preview.connect(self._show_processing_frame)
         task.face_found.connect(self._live_face_found)
         task.segments_found.connect(self._live_segments_found)
@@ -10198,7 +11037,12 @@ class ScenespyApp(QMainWindow):
             self.action_button.style().polish(self.action_button)
             return
         disabled_reason = ""
-        if self.current_media and self.current_media.exported:
+        if (self.current_media and self.current_media.mode == "search" and
+                self.current_media.analyzed):
+            label = "Search complete"
+            enabled = False
+            button_style = "success"
+        elif self.current_media and self.current_media.exported:
             label = "Finished"
             enabled = False
             button_style = "success"
@@ -10235,6 +11079,10 @@ class ScenespyApp(QMainWindow):
             if self.current_media and not enabled:
                 disabled_reason = (
                     "Restore at least one timeline sequence before starting.")
+            input_error = self._analysis_input_error()
+            if enabled and input_error:
+                enabled = False
+                disabled_reason = input_error
             button_style = "primary"
         self.action_button.setText(label)
         self.action_button.setEnabled(enabled)
@@ -10244,6 +11092,38 @@ class ScenespyApp(QMainWindow):
         self.action_button.setObjectName(button_style)
         self.action_button.style().unpolish(self.action_button)
         self.action_button.style().polish(self.action_button)
+
+    def _analysis_input_error(self, mode=None):
+        """Return why Reconstruction/Search cannot start, or an empty string."""
+        mode = str(mode or (self.mode.currentData() if hasattr(
+            self, "mode") else ""))
+        if mode not in ("reconstruction", "search"):
+            return ""
+        media = self.current_media
+        if media is None:
+            return "Import a source video before starting."
+        source = str(getattr(media, "reconstruction_source_path", "") or
+                     media.path or "")
+        if not source or not os.path.isfile(source):
+            return "Select a valid Source video before starting."
+        if mode == "reconstruction":
+            reference = str(getattr(
+                media, "reconstruction_reference_path", "") or "")
+            if not reference:
+                return "Select a Target Video before starting."
+            if not os.path.isfile(reference):
+                return "The selected Target Video is no longer available."
+            return ""
+        action = str(self.search_action.currentData() or "image")
+        inputs = getattr(media, "search_inputs", {})
+        paths = list(inputs.get(action, [])) if isinstance(inputs, dict) else []
+        if not paths:
+            names = {"image": "image", "scene": "scene",
+                     "faces": "face image"}
+            return f"Select at least one {names.get(action, 'file')} before starting."
+        if any(not path or not os.path.isfile(path) for path in paths):
+            return "One or more selected search files are no longer available."
+        return ""
 
     def _set_working_ui(self, working):
         # Keep scrolling available so long filenames remain inspectable.  In
@@ -10261,7 +11141,13 @@ class ScenespyApp(QMainWindow):
         # add_cut() also retains its task guard as a second line of defense.
         if working:
             self.preanalysis_cut_button.setEnabled(False)
-        for control in (self.mode, self.sensitivity, self.interval, self.accel):
+        for control in (self.mode, self.sensitivity, self.search_action,
+                        self.search_file_button,
+                        self.reconstruction_source,
+                        self.reconstruction_source_button,
+                        self.reconstruction_reference,
+                        self.reconstruction_file_button,
+                        self.interval, self.accel):
             control.setEnabled(not working)
         self._sync_custom_threshold_visibility()
         self._update_transport_access()
@@ -10456,6 +11342,57 @@ class ScenespyApp(QMainWindow):
             stage = "cut"
         self._set_progress_metrics(
             detected, cut, getattr(self, "_metric_mode", None), stage=stage)
+
+    def _reconstruction_pipeline_status(self, payload):
+        """Render truthful, stage-specific Reconstruction counters."""
+        if (not isinstance(payload, dict) or not self.task or
+                not self._current_media_is_processing()):
+            return
+        stage = str(payload.get("stage") or "")
+        current = max(0, int(payload.get("current") or 0))
+        total = max(0, int(payload.get("total") or 0))
+        if stage == "index":
+            text = f"Source samples indexed: {current} / {total}"
+        elif stage == "index_cached":
+            text = f"Source index loaded from cache: {current} samples"
+        elif stage == "match":
+            text = f"Target samples matched: {current} / {total}"
+        elif stage == "refine":
+            text = f"Boundaries refined: {current} / {total}"
+        elif stage == "audio":
+            text = (f"Audio tracks matched: {current}"
+                    if payload.get("complete") else "Matching audio tracks")
+        elif stage == "preview":
+            text = "Building reconstructed preview"
+        elif stage == "render":
+            seconds = max(0.0, float(payload.get("seconds") or 0.0))
+            duration = max(seconds, float(payload.get("duration") or 0.0))
+            text = (
+                "Rendered: "
+                f"{self._player_timecode(seconds, duration)} / "
+                f"{self._player_timecode(duration, duration)}")
+            if (self._processing_preview_selected() and
+                    self.processing_preview.text() !=
+                    "Rendering reconstruction"):
+                self.processing_preview.clear_source()
+                self.processing_preview.setText("Rendering reconstruction")
+                self.processing_preview.setStyleSheet(
+                    "background:#000000; color:#8b949e; border:0; "
+                    "font-size:12px;")
+        elif stage == "comparison":
+            text = "Preparing target comparison"
+            if self._processing_preview_selected():
+                self.processing_preview.clear_source()
+                self.processing_preview.setText("Preparing target comparison")
+        elif stage == "segments":
+            black = max(0, int(payload.get("black") or 0))
+            text = f"Matched segments: {current} / {total} · Black fills: {black}"
+        else:
+            return
+        self._metric_mode = "reconstruction"
+        self._metric_stage = "pipeline"
+        self.progress_metrics.setText(text)
+        self.progress_metrics.show()
 
     def _live_face_found(self, media, event):
         """Receive finalized face tracks on the UI thread."""

@@ -76,6 +76,17 @@ class MediaItem:
     variable_frame_rate: bool = False
     frame_times: list[float] = field(default_factory=list, repr=False)
     media_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    reconstruction_action: str = "video"
+    search_action: str = "image"
+    search_inputs: dict[str, list[str]] = field(default_factory=dict)
+    reconstruction_source_path: str = ""
+    reconstruction_reference_path: str = ""
+    reconstruction_preview_path: str = ""
+    reconstruction_target_proxy_path: str = ""
+    reconstruction_segments: list[dict] = field(default_factory=list)
+    reconstruction_source_timing: dict = field(default_factory=dict)
+    reconstruction_image_match: dict = field(default_factory=dict)
+    reconstruction_audio_matches: list[dict] = field(default_factory=list)
 
     def seconds_for_frame(self, frame: int | float) -> float:
         """Map a frame onto the player's canonical media duration."""
