@@ -23,6 +23,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 import av
+import certifi
 import cv2
 import qtawesome as qta
 
@@ -92,6 +93,8 @@ INDICATOR_PLAY_POINTS = (
     QPointF(-2.5, -4), QPointF(4, 0), QPointF(-2.5, 4))
 QUEUE_RESULT_PREVIEW_MIN_MS = 900
 UPDATE_API_URL = "https://api.github.com/repos/guilhermejaques/scenespy/releases/latest"
+UPDATE_LATEST_URL = "https://github.com/guilhermejaques/scenespy/releases/latest"
+UPDATE_DOWNLOAD_BASE = "https://github.com/guilhermejaques/scenespy/releases/download"
 UPDATE_ALLOWED_HOSTS = {
     "api.github.com",
     "github.com",
@@ -121,6 +124,46 @@ def update_asset_suffix(system=None, machine=None):
 def _trusted_update_url(url):
     parsed = urllib.parse.urlparse(str(url))
     return parsed.scheme == "https" and parsed.hostname in UPDATE_ALLOWED_HOSTS
+
+
+def _open_update_url(request, timeout):
+    """Open GitHub using a CA bundle that is also present in frozen builds."""
+    import ssl
+    context = ssl.create_default_context(cafile=certifi.where())
+    return urllib.request.urlopen(request, timeout=timeout, context=context)
+
+
+def _release_from_latest_url(url, current_version=__version__, system=None,
+                             machine=None):
+    """Build release metadata from GitHub's non-prerelease latest redirect."""
+    if not _trusted_update_url(url):
+        return None
+    parsed = urllib.parse.urlparse(str(url))
+    match = re.fullmatch(
+        r"/guilhermejaques/scenespy/releases/tag/([^/]+)", parsed.path)
+    if not match:
+        return None
+    tag = urllib.parse.unquote(match.group(1))
+    if not re.fullmatch(r"v?\d+\.\d+\.\d+", tag, re.IGNORECASE):
+        return None
+    latest = tag.lstrip("vV")
+    if not latest or version_tuple(latest) <= version_tuple(current_version):
+        return None
+    suffix = update_asset_suffix(system, machine)
+    if not suffix:
+        return None
+    asset_name = f"Scenespy-{latest}{suffix}"
+    encoded_tag = urllib.parse.quote(tag, safe="")
+    encoded_name = urllib.parse.quote(asset_name, safe="")
+    download_url = f"{UPDATE_DOWNLOAD_BASE}/{encoded_tag}/{encoded_name}"
+    return {
+        "version": latest,
+        "name": asset_name,
+        "url": download_url,
+        "checksum_url": download_url + ".sha256",
+        "size": 0,
+        "notes": "",
+    }
 
 
 def place_timeline_indicator_lane(left, occupied_right_edges):
@@ -1399,49 +1442,76 @@ class CompactMenuItem(QWidget):
 class UpdateCheckTask(QThread):
     updateAvailable = Signal(object)
 
+    @staticmethod
+    def _request(url, method="GET", accept=None):
+        headers = {"User-Agent": f"Scenespy/{__version__}"}
+        if accept:
+            headers["Accept"] = accept
+        return urllib.request.Request(url, headers=headers, method=method)
+
+    def _from_api(self):
+        request = self._request(UPDATE_API_URL, accept="application/vnd.github+json")
+        with _open_update_url(request, timeout=8) as response:
+            if not _trusted_update_url(response.geturl()):
+                raise RuntimeError("GitHub API redirected to an untrusted host")
+            release = json.loads(response.read().decode("utf-8"))
+        latest = str(release.get("tag_name") or "").lstrip("vV")
+        if not latest or version_tuple(latest) <= version_tuple(__version__):
+            return None
+        suffix = update_asset_suffix()
+        assets = release.get("assets") or []
+        asset = next((item for item in assets
+                      if str(item.get("name") or "").lower().endswith(suffix)), None)
+        if not asset:
+            raise RuntimeError("The latest release has no installer for this platform")
+        asset_name = str(asset.get("name") or "")
+        checksum = next((item for item in assets
+                         if str(item.get("name") or "") == asset_name + ".sha256"), None)
+        download_url = str(asset.get("browser_download_url") or "")
+        checksum_url = str((checksum or {}).get("browser_download_url") or "")
+        if (Path(asset_name).name != asset_name or
+                not _trusted_update_url(download_url) or
+                not _trusted_update_url(checksum_url)):
+            raise RuntimeError("The latest release contains unsafe update links")
+        return {
+            "version": latest,
+            "name": asset_name,
+            "url": download_url,
+            "checksum_url": checksum_url,
+            "size": max(0, int(asset.get("size") or 0)),
+            "notes": str(release.get("body") or "").strip(),
+        }
+
+    def _from_latest_redirect(self):
+        # This GitHub redirect resolves only to the newest stable release and
+        # does not consume the REST API rate limit.
+        with _open_update_url(self._request(UPDATE_LATEST_URL, method="HEAD"),
+                              timeout=8) as response:
+            release = _release_from_latest_url(response.geturl())
+        if not release:
+            return None
+        # Confirm both predictable assets exist before prompting the user.
+        for key in ("url", "checksum_url"):
+            with _open_update_url(self._request(release[key], method="HEAD"),
+                                  timeout=8) as response:
+                if not _trusted_update_url(response.geturl()):
+                    raise RuntimeError("GitHub redirected an update to an untrusted host")
+                if key == "url":
+                    release["size"] = max(
+                        0, int(response.headers.get("Content-Length") or 0))
+        return release
+
     def run(self):
         try:
-            request = urllib.request.Request(
-                UPDATE_API_URL,
-                headers={
-                    "Accept": "application/vnd.github+json",
-                    "User-Agent": f"Scenespy/{__version__}",
-                },
-            )
-            with urllib.request.urlopen(request, timeout=8) as response:
-                if not _trusted_update_url(response.geturl()):
-                    return
-                release = json.loads(response.read().decode("utf-8"))
-            latest = str(release.get("tag_name") or "").lstrip("vV")
-            if not latest or version_tuple(latest) <= version_tuple(__version__):
-                return
-            suffix = update_asset_suffix()
-            assets = release.get("assets") or []
-            asset = next((item for item in assets
-                          if str(item.get("name") or "").lower().endswith(suffix)), None)
-            if not asset:
-                return
-            asset_name = str(asset.get("name") or "")
-            checksum_name = asset_name + ".sha256"
-            checksum = next((item for item in assets
-                             if str(item.get("name") or "") == checksum_name), None)
-            download_url = str(asset.get("browser_download_url") or "")
-            checksum_url = str((checksum or {}).get("browser_download_url") or "")
-            if (Path(asset_name).name != asset_name or
-                    not _trusted_update_url(download_url) or
-                    not _trusted_update_url(checksum_url)):
-                return
-            self.updateAvailable.emit({
-                "version": latest,
-                "name": asset_name,
-                "url": download_url,
-                "checksum_url": checksum_url,
-                "size": max(0, int(asset.get("size") or 0)),
-                "notes": str(release.get("body") or "").strip(),
-            })
+            release = self._from_api()
         except Exception:
-            # Update checks are opportunistic and never interrupt app startup.
-            return
+            try:
+                release = self._from_latest_redirect()
+            except Exception:
+                # Update checks are opportunistic and never interrupt startup.
+                return
+        if release:
+            self.updateAvailable.emit(release)
 
 
 class UpdateDownloadTask(QThread):
@@ -1457,7 +1527,7 @@ class UpdateDownloadTask(QThread):
     def _open(url):
         request = urllib.request.Request(
             url, headers={"User-Agent": f"Scenespy/{__version__}"})
-        response = urllib.request.urlopen(request, timeout=30)
+        response = _open_update_url(request, timeout=30)
         if not _trusted_update_url(response.geturl()):
             response.close()
             raise RuntimeError("GitHub redirected the update to an untrusted host.")
