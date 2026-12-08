@@ -15,6 +15,49 @@ from scenespy.reconstruction_engine import (ReconstructionEngine, VisualMatch,
 
 
 class ReconstructionDescriptorTests(unittest.TestCase):
+    def test_similar_scene_search_groups_temporally_adjacent_evidence(self):
+        engine = ReconstructionEngine("source.mp4", sample_interval=1.0)
+        engine.source_times = np.arange(6, dtype=np.float64)
+        unrelated = np.zeros((3, 4), dtype=np.float32)
+        unrelated[:, 0] = 1.0
+        matching = np.zeros((3, 4), dtype=np.float32)
+        matching[:, 1] = 1.0
+        engine.source_descriptors = np.stack([
+            unrelated, unrelated, matching, matching, unrelated, unrelated])
+
+        with patch("scenespy.reconstruction_engine.cv2.imread",
+                   return_value=np.ones((8, 8, 3), dtype=np.uint8)), \
+                patch("scenespy.reconstruction_engine.frame_descriptor",
+                      return_value=matching), \
+                patch("scenespy.reconstruction_engine._window_descriptors",
+                      return_value=np.empty((0, 3, 4), dtype=np.float32)), \
+                patch("scenespy.reconstruction_engine.probe_video_timing",
+                      return_value=VideoTiming(24.0, 6.0, 144)):
+            results = engine.find_similar_scenes(["reference.jpg"])
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["start_seconds"], 1.5)
+        self.assertEqual(results[0]["end_seconds"], 3.5)
+        self.assertEqual(results[0]["reference_files"], ["reference.jpg"])
+        self.assertGreaterEqual(results[0]["confidence"], .99)
+
+    def test_similar_scene_search_rejects_weak_unrelated_reference(self):
+        engine = ReconstructionEngine("source.mp4", sample_interval=1.0)
+        engine.source_times = np.arange(3, dtype=np.float64)
+        source = np.zeros((3, 4), dtype=np.float32)
+        source[:, 0] = 1.0
+        query = np.zeros((3, 4), dtype=np.float32)
+        query[:, 1] = 1.0
+        engine.source_descriptors = np.stack([source, source, source])
+
+        with patch("scenespy.reconstruction_engine.cv2.imread",
+                   return_value=np.ones((8, 8, 3), dtype=np.uint8)), \
+                patch("scenespy.reconstruction_engine.frame_descriptor",
+                      return_value=query):
+            results = engine.find_similar_scenes(["unrelated.jpg"])
+
+        self.assertEqual(results, [])
+
     @staticmethod
     def sample_frame():
         frame = np.zeros((360, 640, 3), dtype=np.uint8)

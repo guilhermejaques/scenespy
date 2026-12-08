@@ -29,10 +29,35 @@ def sample_track(track_id=1, frames=5):
         "last_seen": 0.2,
         "best_time": 0.1,
         "review_candidates": [],
+        "identity_samples": [(0.8, np.full(
+            (16, 16, 3), 127, dtype=np.uint8))],
     }
 
 
 class FaceCandidateTests(unittest.TestCase):
+    def test_identity_match_requires_corroboration_near_threshold(self):
+        engine = FaceDetectionEngine(
+            "video.mp4", "output", identity_images=["person.jpg"])
+        engine.identity_references = [{
+            "file": "person.jpg",
+            "feature": np.array([[1.0, 0.0]], dtype=np.float32)}]
+        features = iter((np.array([[0.46, 0.0]], dtype=np.float32),
+                         np.array([[0.43, 0.0]], dtype=np.float32)))
+        engine._identity_feature = lambda _face: next(features)
+        track = sample_track()
+        track["identity_samples"].append(track["identity_samples"][0])
+        self.assertEqual(engine._identity_match(track)[1], "person.jpg")
+
+    def test_identity_match_rejects_one_borderline_observation(self):
+        engine = FaceDetectionEngine(
+            "video.mp4", "output", identity_images=["person.jpg"])
+        engine.identity_references = [{
+            "file": "person.jpg",
+            "feature": np.array([[1.0, 0.0]], dtype=np.float32)}]
+        engine._identity_feature = lambda _face: np.array(
+            [[0.46, 0.0]], dtype=np.float32)
+        self.assertIsNone(engine._identity_match(sample_track()))
+
     def test_apple_mps_is_validated_and_falls_back_before_processing(self):
         created_models = []
 

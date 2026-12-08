@@ -388,6 +388,7 @@ MODE_ACCEL_COMPAT = {
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
 
 MODE_ABBREV = {"faces": "FD", "scene": "SD", "audio": "AD", "interval": "ES",
+               "search_scenes": "SS",
                "reconstruction": "RC", "search": "SE"}
 
 

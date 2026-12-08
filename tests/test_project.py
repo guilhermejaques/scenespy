@@ -295,7 +295,9 @@ class ProjectModelTests(unittest.TestCase):
                 "query.png", 72, .97, alternatives=[
                     {"frame": 71, "confidence": .95},
                     {"frame": 72, "confidence": .97}],
-                original_frame=72, rank=1)],
+                original_frame=72, rank=1, end_frame=96,
+                query_files=["query.png", "reference.mp4"],
+                evidence_count=4)],
             excluded_segments=[2],
             removed_segments=[3],
         )], queue_mode=True)
@@ -320,6 +322,12 @@ class ProjectModelTests(unittest.TestCase):
         self.assertEqual(
             loaded.media[0].search_results[0].alternatives[1]["confidence"],
             .97)
+        self.assertEqual(loaded.media[0].search_results[0].end_frame, 96)
+        self.assertEqual(
+            loaded.media[0].search_results[0].query_files,
+            ["query.png", "reference.mp4"])
+        self.assertEqual(
+            loaded.media[0].search_results[0].evidence_count, 4)
         self.assertTrue(loaded.media[0].analyzed)
         self.assertTrue(loaded.media[0].exported)
         self.assertEqual(loaded.media[0].mode, "interval")

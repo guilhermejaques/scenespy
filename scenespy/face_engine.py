@@ -267,6 +267,31 @@ class FaceDetectionEngine:
         except Exception:
             return None
 
+    def _aligned_identity_face(self, image, box, keypoints, confidence=1.0):
+        """Align a YOLO face to SFace's canonical five-point geometry."""
+        if image is None or image.size == 0:
+            return None
+        x1, y1, x2, y2 = [float(value) for value in box]
+        points = np.asarray(keypoints, dtype=np.float32).reshape(-1, 2)
+        if len(points) >= 5 and self.face_recognizer is not None:
+            # YOLO: left eye, right eye, nose, left mouth, right mouth.
+            # FaceRecognizerSF/YuNet: right eye, left eye, nose, right mouth,
+            # left mouth.
+            ordered = points[[1, 0, 2, 4, 3]].reshape(-1)
+            face_row = np.array([[
+                x1, y1, max(1.0, x2 - x1), max(1.0, y2 - y1),
+                *ordered.tolist(), float(confidence)]], dtype=np.float32)
+            try:
+                aligned = self.face_recognizer.alignCrop(image, face_row)
+                if aligned is not None and aligned.size:
+                    return aligned
+            except Exception:
+                pass
+        height, width = image.shape[:2]
+        ix1, iy1 = max(0, int(x1)), max(0, int(y1))
+        ix2, iy2 = min(width, int(x2)), min(height, int(y2))
+        return self._recognition_crop(image[iy1:iy2, ix1:ix2])
+
     def _load_identity_references(self):
         references = []
         for path in self.identity_images:
@@ -278,6 +303,8 @@ class FaceDetectionEngine:
                 device=self.device, half=self.device.startswith("cuda"),
                 verbose=False)[0]
             candidates = []
+            keypoints_xy = (results.keypoints.xy if
+                            results.keypoints is not None else None)
             for index, box in enumerate(results.boxes.xyxy):
                 x1, y1, x2, y2 = map(int, box.squeeze().tolist())
                 x1, y1 = max(0, x1), max(0, y1)
@@ -291,7 +318,11 @@ class FaceDetectionEngine:
                 except Exception:
                     pass
                 area = max(1, (x2 - x1) * (y2 - y1))
-                candidates.append((area * confidence, face))
+                points = ([] if keypoints_xy is None else
+                          keypoints_xy[index].detach().cpu().numpy())
+                aligned = self._aligned_identity_face(
+                    image, (x1, y1, x2, y2), points, confidence)
+                candidates.append((area * confidence, aligned))
             if not candidates:
                 continue
             _score, face = max(candidates, key=lambda item: item[0])
@@ -606,7 +637,7 @@ class FaceDetectionEngine:
             "recent_candidates": [candidate],
             "review_candidates": [candidate],
             "identity_samples": [(float(detection["quality"]),
-                                  detection["face_raw"].copy())],
+                                  detection["identity_face"].copy())],
         }
 
     def _update_face_track(self, track, detection, ttl_frames, min_lm_frames, frame_idx, fps):
@@ -643,7 +674,7 @@ class FaceDetectionEngine:
             track["valid"] = min(track["valid"] + 1, track["frames"])
         samples = track.setdefault("identity_samples", [])
         samples.append((float(detection["quality"]),
-                        detection["face_raw"].copy()))
+                        detection["identity_face"].copy()))
         samples.sort(key=lambda item: item[0], reverse=True)
         del samples[5:]
 
@@ -805,6 +836,8 @@ class FaceDetectionEngine:
                 detections = []
                 boxes_xyxy = results.boxes.xyxy
                 boxes_conf = getattr(results.boxes, "conf", None)
+                boxes_keypoints = (results.keypoints.xy if
+                                   results.keypoints is not None else None)
                 for box_index, box in enumerate(boxes_xyxy):
                     box = box.squeeze()
                     x1, y1, x2, y2 = map(int, box.tolist())
@@ -844,6 +877,11 @@ class FaceDetectionEngine:
                     quality = self._face_quality_score(
                         (x1, y1, x2, y2), frame.shape, confidence, sharp)
                     landmarks_valid = self._valid_landmarks(face_raw)
+                    identity_points = ([] if boxes_keypoints is None else
+                                       boxes_keypoints[box_index].detach().cpu().numpy())
+                    identity_face = self._aligned_identity_face(
+                        frame, (x1, y1, x2, y2), identity_points,
+                        confidence) if self.identity_mode else face_raw
                     detections.append({
                         "box": (x1, y1, x2, y2),
                         "crop_box": (cx1, cy1, cx2, cy2),
@@ -855,6 +893,7 @@ class FaceDetectionEngine:
                         "face_aspect": aspect,
                         "touches_top": y1 <= max(2, int(frame.shape[0] * 0.03)),
                         "landmarks_valid": landmarks_valid,
+                        "identity_face": identity_face,
                     })
 
                 for t in tracks:

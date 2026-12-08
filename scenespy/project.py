@@ -53,6 +53,9 @@ class SearchResultEvent:
     alternatives: list[dict] = field(default_factory=list)
     original_frame: int = 0
     rank: int = 1
+    end_frame: int = 0
+    query_files: list[str] = field(default_factory=list)
+    evidence_count: int = 1
     event_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 

@@ -3634,7 +3634,10 @@ class TimelineView(QGraphicsView):
                 f"Cut · {self.display_timecode(self.media.seconds_for_frame(event.frame), self.media.duration)}")
             self.scene().addItem(handle)
         if self.media.faces:
-            face_y = 136 if self.media.mode != "faces" else 100
+            face_y = (100 if (
+                self.media.mode == "faces" or
+                (self.media.mode == "search" and
+                 self.media.search_action == "faces")) else 136)
             lane_right_edges = []
             face_events = sorted(
                 (face for face in self.media.faces
@@ -5408,6 +5411,7 @@ class ScenespyApp(QMainWindow):
         analysis_scroll.setMinimumWidth(220)
         analysis_scroll.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self.analysis_scroll = analysis_scroll
         root.addWidget(analysis_scroll)
         root.setSizes([225, 950, 275])
         root.splitterMoved.connect(
@@ -5491,7 +5495,7 @@ class ScenespyApp(QMainWindow):
         self.search_action.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.search_action.addItem("Find Image in Video", "image")
-        self.search_action.addItem("Find Scene in Video", "scene")
+        self.search_action.addItem("Find Similar Scenes", "scene")
         self.search_action.addItem("Find Faces in Video", "faces")
         self.search_file_button = QToolButton()
         self.search_file_button.setObjectName("reconstructionFileButton")
@@ -7364,6 +7368,7 @@ class ScenespyApp(QMainWindow):
         if not event.original_frame:
             event.original_frame = event.frame
         event.frame = target_frame
+        self._sync_similar_scene_boundary(event)
         media.normalize_cuts()
         self.timeline.rebuild()
         self._timeline_content_changed()
@@ -7371,6 +7376,7 @@ class ScenespyApp(QMainWindow):
 
     def _cut_marker_moved(self, event):
         """Refresh Selection during a drag without rebuilding the timeline."""
+        self._sync_similar_scene_boundary(event)
         selected = self.selected_cut
         if (not isinstance(event, CutEvent) or
                 not isinstance(selected, CutEvent) or
@@ -7379,6 +7385,27 @@ class ScenespyApp(QMainWindow):
         self.selection_detail.setText(
             f"Frame {event.frame}\nSource: {event.source}")
         self._set_cut_time_editor(event)
+
+    def _sync_similar_scene_boundary(self, cut):
+        """Keep a manually edited scene-search cut and its result identical."""
+        media = self.current_media
+        if (not media or media.mode != "search" or
+                media.search_action != "scene" or
+                not isinstance(cut, CutEvent)):
+            return
+        parts = str(cut.source or "").split(":")
+        if len(parts) != 3 or parts[0] != "similar_scene":
+            return
+        _kind, event_id, edge = parts
+        result = next((
+            item for item in media.search_results
+            if item.event_id == event_id), None)
+        if result is None:
+            return
+        if edge == "start":
+            result.frame = min(int(cut.frame), max(0, result.end_frame - 1))
+        elif edge == "end":
+            result.end_frame = max(int(cut.frame), result.frame + 1)
 
     def _set_segment_selection_detail(self, start_seconds, end_seconds, index,
                                       include_analysis_details=True):
@@ -8865,20 +8892,36 @@ class ScenespyApp(QMainWindow):
 
     def _set_face_navigation_state(self, event=None):
         search_result = isinstance(event, SearchResultEvent)
+        scene_result = bool(
+            search_result and self.current_media and
+            self.current_media.mode == "search" and
+            self.current_media.search_action == "scene")
         self.face_save_button.setVisible(
-            isinstance(event, (FaceEvent, SearchResultEvent)))
-        self.face_previous_button.setIcon(themed_icon("fa6s.chevron-left"))
-        self.face_next_button.setIcon(themed_icon("fa6s.chevron-right"))
+            isinstance(event, (FaceEvent, SearchResultEvent)) and
+            not scene_result)
+        self.face_previous_button.setIcon(
+            self._segment_first_icon if scene_result else
+            themed_icon("fa6s.chevron-left"))
+        self.face_next_button.setIcon(
+            self._segment_last_icon if scene_result else
+            themed_icon("fa6s.chevron-right"))
         self.face_previous_button.setToolTip(
+            "Show first frame" if scene_result else
             "Previous similar frame" if search_result else
             "Previous frame for this face")
         self.face_next_button.setToolTip(
+            "Show last frame" if scene_result else
             "Next similar frame" if search_result else
             "Next frame for this face")
         self.face_reset_button.setToolTip(
             "Restore best matched frame" if search_result else
             "Restore automatically selected frame")
         if search_result:
+            if scene_result:
+                self.face_previous_button.setEnabled(True)
+                self.face_next_button.setEnabled(event.end_frame > event.frame)
+                self.face_reset_button.setEnabled(False)
+                return
             frames = sorted(event.alternatives,
                             key=lambda candidate: int(candidate["frame"]))
             current = next((index for index, candidate in enumerate(frames)
@@ -9056,8 +9099,25 @@ class ScenespyApp(QMainWindow):
         self.timeline.invalidate_face_thumbnail(str(previous_path))
         self.timeline.invalidate_face_thumbnail(event.crop_file)
         self._mark_current_unexported()
-        self.timeline.rebuild()
-        self.show_cut(event)
+        # Rebuilding the timeline and refreshing Selection changes several
+        # widgets in sequence (button visibility, wrapped detail text and the
+        # preview pixmap).  Painting those intermediate layouts can briefly
+        # toggle the analysis scrollbar and make the whole action row jump.
+        # Commit the complete visual state as one paint instead.
+        paint_targets = [self.selection_card]
+        analysis_viewport = getattr(
+            getattr(self, "analysis_scroll", None), "viewport", lambda: None)()
+        if analysis_viewport is not None:
+            paint_targets.append(analysis_viewport)
+        for target_widget in paint_targets:
+            target_widget.setUpdatesEnabled(False)
+        try:
+            self.timeline.rebuild()
+            self.show_cut(event)
+        finally:
+            for target_widget in reversed(paint_targets):
+                target_widget.setUpdatesEnabled(True)
+                target_widget.update()
         return True
 
     def step_face_frame(self, direction):
@@ -9079,6 +9139,15 @@ class ScenespyApp(QMainWindow):
             return
         event = self.selected_cut
         if isinstance(event, SearchResultEvent):
+            if (self.current_media.search_action == "scene" and
+                    event.end_frame > event.frame):
+                frame = (event.frame if direction < 0 else
+                         max(event.frame, event.end_frame - 1))
+                self._show_segment_still(frame)
+                seconds = self.current_media.seconds_for_frame(frame)
+                self.timeline.set_position(seconds)
+                self.player.setPosition(round(seconds * 1000))
+                return
             frames = sorted(event.alternatives,
                             key=lambda candidate: int(candidate["frame"]))
             current = next((index for index, candidate in enumerate(frames)
@@ -9255,11 +9324,14 @@ class ScenespyApp(QMainWindow):
             self._sync_audio_selection_visualizer()
             return
         if isinstance(event, SearchResultEvent):
+            scene_result = bool(
+                self.current_media.search_action == "scene" and
+                event.end_frame > event.frame)
             self.segment_cut_button.setVisible(False)
             self.face_previous_button.setVisible(True)
             self.face_next_button.setVisible(True)
-            self.face_reset_button.setVisible(True)
-            self.face_save_button.setVisible(True)
+            self.face_reset_button.setVisible(not scene_result)
+            self.face_save_button.setVisible(not scene_result)
             self.remove_button.setVisible(True)
             self.video.face_overlay.clear_face()
             self.face_review_preview.clear_source()
@@ -9274,20 +9346,37 @@ class ScenespyApp(QMainWindow):
                 index for index, candidate in enumerate(alternatives)
                 if int(candidate["frame"]) == event.frame), 0)
             seconds = self.current_media.seconds_for_frame(event.frame)
-            self.selection_title.setText("Image match")
-            self.selection_detail.setText(
-                f"Query: {Path(event.query_file).name}\n"
-                f"Frame: {event.frame + 1}\n"
-                f"Time: {self._player_timecode(seconds, self.current_media.duration)}\n"
-                f"Confidence: {event.confidence:.1%}\n"
-                f"Result: {event.rank}\n"
-                f"Candidate: {candidate_index + 1}/{max(1, len(alternatives))}\n"
-                f"Status: {'Included' if event.enabled else 'Hidden'}")
+            if scene_result:
+                end_seconds = self.current_media.seconds_for_frame(
+                    event.end_frame)
+                references = event.query_files or [event.query_file]
+                self.selection_title.setText("Similar scene")
+                self.selection_detail.setText(
+                    f"Start: {self._player_timecode(seconds, self.current_media.duration)}\n"
+                    f"End: {self._player_timecode(end_seconds, self.current_media.duration)}\n"
+                    f"Duration: {max(0.0, end_seconds - seconds):.3f} s\n"
+                    f"Confidence: {event.confidence:.1%}\n"
+                    f"Reference support: {len(references)} file(s) Â· "
+                    f"{event.evidence_count} observation(s)\n"
+                    f"Result: {event.rank}\n"
+                    f"Status: {'Included' if event.enabled else 'Hidden'}")
+            else:
+                self.selection_title.setText("Image match")
+                self.selection_detail.setText(
+                    f"Query: {Path(event.query_file).name}\n"
+                    f"Frame: {event.frame + 1}\n"
+                    f"Time: {self._player_timecode(seconds, self.current_media.duration)}\n"
+                    f"Confidence: {event.confidence:.1%}\n"
+                    f"Result: {event.rank}\n"
+                    f"Candidate: {candidate_index + 1}/{max(1, len(alternatives))}\n"
+                    f"Status: {'Included' if event.enabled else 'Hidden'}")
             self.remove_button.setIcon(themed_icon(
                 "fa6s.trash" if event.enabled else "fa6s.arrow-up"))
             self.remove_button.setToolTip(
-                "Hide matched frame" if event.enabled else
-                "Restore matched frame")
+                ("Hide similar scene" if scene_result else
+                 "Hide matched frame") if event.enabled else
+                ("Restore similar scene" if scene_result else
+                 "Restore matched frame"))
             self.selection_preview.clear_source()
             self._show_segment_still(event.frame)
         elif isinstance(event, FaceEvent):
@@ -9411,9 +9500,13 @@ class ScenespyApp(QMainWindow):
             return
         if isinstance(self.selected_cut, SearchResultEvent):
             event = self.selected_cut
+            scene_result = bool(
+                self.current_media.search_action == "scene")
             self._record_timeline_edit(
-                "Restore image match" if not event.enabled else
-                "Hide image match")
+                ("Restore similar scene" if scene_result else
+                 "Restore image match") if not event.enabled else
+                ("Hide similar scene" if scene_result else
+                 "Hide image match"))
             event.enabled = not event.enabled
             self._mark_current_unexported()
             self._refresh_media_metrics()
@@ -9452,6 +9545,11 @@ class ScenespyApp(QMainWindow):
         """Remove one boundary and make the resulting merged segment active."""
         if (self._current_media_is_processing() or not self.current_media or
                 not isinstance(event, CutEvent)):
+            return
+        if str(event.source or "").startswith("similar_scene:"):
+            self.statusBar().showMessage(
+                "Similar-scene boundaries can be moved but not removed. "
+                "Hide the scene from its indicator instead.", 5000)
             return
         ordered_cuts = sorted(self.current_media.cuts, key=lambda cut: cut.frame)
         boundary_index = next(
@@ -10353,11 +10451,6 @@ class ScenespyApp(QMainWindow):
             self.statusBar().showMessage(input_error, 6000)
             return
         action = (self.search_action.currentData() or "image") if search_mode else "video"
-        if search_mode and action == "scene":
-            QMessageBox.information(
-                self, "Search Engine",
-                "Find Scene in Video is not available yet.")
-            return
         if search_mode:
             selected_inputs = list(getattr(media, "search_inputs", {}).get(
                 action, []))
@@ -10448,6 +10541,20 @@ class ScenespyApp(QMainWindow):
                 task.pipeline_status.emit({
                     "stage": "image_scan", "seconds": seconds,
                     "duration": source_timing.duration})
+            elif stage == "scene_reference":
+                current = max(0, int(payload.get("current", 0)))
+                total = max(1, int(payload.get("total", 1)))
+                ratio = .35 + .20 * current / total
+                label = "Learning scene references"
+                task.pipeline_status.emit({
+                    "stage": "scene_reference", "current": current,
+                    "total": total})
+            elif stage == "scene_match":
+                ratio = .92
+                label = "Finalizing similar scenes"
+                task.pipeline_status.emit({
+                    "stage": "scene_match",
+                    "current": int(payload.get("current", 0))})
             elif stage == "refine":
                 total = max(1, int(payload.get("total_edges", 1)))
                 current = min(total, int(payload.get("edges", 0)))
@@ -10589,6 +10696,55 @@ class ScenespyApp(QMainWindow):
                             alternatives=alternatives,
                             original_frame=frame, rank=rank))
                 return ("search_images", results, [], [], [])
+
+            if action == "scene":
+                task.progress.emit(.02, "Indexing source for scene search")
+                engine.build_index()
+                if task.isInterruptionRequested():
+                    return None
+                found = engine.find_similar_scenes(selected_inputs)
+                if task.isInterruptionRequested():
+                    return None
+                results = []
+                cuts = []
+                for rank, match in enumerate(found, 1):
+                    start = max(0, min(
+                        media.total_frames - 1,
+                        media.frame_for_seconds(match["start_seconds"])))
+                    end = max(start + 1, min(
+                        media.total_frames,
+                        media.frame_for_seconds(match["end_seconds"])))
+                    peak = max(start, min(
+                        end - 1,
+                        media.frame_for_seconds(match["peak_seconds"])))
+                    query_files = list(match.get("reference_files") or
+                                       selected_inputs)
+                    result_event = SearchResultEvent(
+                        query_file=(query_files[0] if query_files else ""),
+                        query_files=query_files, frame=start,
+                        end_frame=end,
+                        confidence=float(match["confidence"]),
+                        alternatives=[{
+                            "frame": peak,
+                            "confidence": float(match["confidence"]),
+                        }],
+                        original_frame=start, rank=rank,
+                        evidence_count=int(match.get(
+                            "evidence_count", 1)))
+                    results.append(result_event)
+                    if 0 < start < media.total_frames:
+                        cuts.append(CutEvent(
+                            frame=start,
+                            source=(f"similar_scene:{result_event.event_id}:"
+                                    "start"),
+                            confidence=result_event.confidence))
+                    if 0 < end < media.total_frames:
+                        cuts.append(CutEvent(
+                            frame=end,
+                            source=(f"similar_scene:{result_event.event_id}:"
+                                    "end"),
+                            confidence=result_event.confidence))
+                return ("search_scenes", results, cuts, [], [])
 
             reference_timing = target_timing
             engine.build_index()
@@ -10733,8 +10889,10 @@ class ScenespyApp(QMainWindow):
             self.analysis_finished(target, result),
             "Searching video" if search_mode else "Analyzing restoration",
             preview_media=media,
-            done_label=("Image found" if action == "image"
-                        else "Video restored"))
+            done_label=("Image found" if action == "image" else
+                        "Faces found" if action == "faces" else
+                        "Similar scenes found" if action == "scene" else
+                        "Video restored"))
 
     def _process_batch_item(self, task, media, edit_plan, output, mode,
                             sensitivity, interval, accel):
@@ -11179,7 +11337,7 @@ class ScenespyApp(QMainWindow):
             media.reconstruction_target_proxy_path = str(
                 events.get("comparison_proxy") or "")
             media.reconstruction_reference_path = str(events["reference"])
-        elif kind == "search_images":
+        elif kind in ("search_images", "search_scenes"):
             media.reconstruction_segments = []
             media.reconstruction_preview_path = ""
             media.reconstruction_reference_path = ""
@@ -11216,6 +11374,7 @@ class ScenespyApp(QMainWindow):
         included_count = max(0, len(media.segments()) - len(set(excluded) | set(removed)))
         label = (f"{len(events)} faces" if kind in ("faces", "search_faces") else
                  f"{len(events)} image matches" if kind == "search_images" else
+                 f"{len(events)} similar scenes" if kind == "search_scenes" else
                  f"{included_count} segments")
         self.statusBar().showMessage(f"Analysis complete · {label}", 8000)
 
@@ -11508,6 +11667,9 @@ class ScenespyApp(QMainWindow):
                 if (media.mode == "faces" or search_faces) else "Complete"))
 
     def _export_search_results(self, folder, media):
+        if media.search_action == "scene":
+            self._export_similar_scenes(folder, media)
+            return
         results = [event for event in media.search_results if event.enabled]
         if not results:
             self.statusBar().showMessage(
@@ -11692,6 +11854,113 @@ class ScenespyApp(QMainWindow):
             self.export_finished(target, output),
             f"Images saved: 0 / {len(results)}", preview_media=media,
             done_label="Search images exported")
+
+    def _export_similar_scenes(self, folder, media):
+        results = [
+            event for event in media.search_results
+            if event.enabled and event.end_frame > event.frame]
+        if not results:
+            self.statusBar().showMessage(
+                "Include at least one similar scene before exporting.", 5000)
+            return
+        accel = self.accel.currentData() or "cpu"
+        segments = [(event.frame, event.end_frame) for event in results]
+        cfg = PROFILES["Normal"].copy()
+        cfg.update(
+            label="Normal", ENCODER=accel, INFERENCE="cpu", DEBUG=False,
+            OUTPUT_MODE="search_scenes")
+        if media.frame_times:
+            cfg["FRAME_TIMES"] = media.frame_times
+
+        def work(task):
+            engine = SceneEngine(
+                media.path, folder, cfg, LogAdapter(task),
+                ProgressAdapter(task), previewer=PreviewAdapter(task),
+                preview_enabled=True,
+                preview_frames=[
+                    frame for start, end in segments
+                    for frame in (start, max(start, end - 1))])
+            engine.scene_mode = True
+            engine.detected = len(segments)
+            engine._start_time = time.time()
+            task.register_cancel(engine.stop)
+            engine.start_preview()
+            complete = False
+            try:
+                engine._cut_scenes(
+                    segments, list(range(1, len(segments) + 1)))
+                if task.isInterruptionRequested():
+                    return None
+                output_dir = engine._cut_output_dir
+                records = []
+                for index, event in enumerate(results, 1):
+                    start_seconds = media.seconds_for_frame(event.frame)
+                    end_seconds = media.seconds_for_frame(event.end_frame)
+                    records.append({
+                        "result_id": event.event_id,
+                        "clip_number": index,
+                        "start_frame": event.frame + 1,
+                        "start_frame_zero_based": event.frame,
+                        "end_frame_exclusive": event.end_frame + 1,
+                        "end_frame_exclusive_zero_based": event.end_frame,
+                        "start_seconds": start_seconds,
+                        "end_seconds": end_seconds,
+                        "duration": max(0.0, end_seconds - start_seconds),
+                        "confidence": event.confidence,
+                        "rank": event.rank,
+                        "evidence_count": event.evidence_count,
+                        "reference_files": list(
+                            event.query_files or [event.query_file]),
+                    })
+                payload = {
+                    "summary": {
+                        "status": "completed",
+                        "mode": "search",
+                        "action": "find_similar_scenes",
+                        "scenes_detected": len(media.search_results),
+                        "scenes_exported": len(records),
+                        "scenes_hidden": sum(
+                            not event.enabled for event in media.search_results),
+                    },
+                    "scenes": records,
+                    "references": list(dict.fromkeys(
+                        path for event in media.search_results
+                        for path in (event.query_files or [event.query_file]))),
+                    "video": {
+                        "file": Path(media.path).name,
+                        "path": media.path,
+                        "fps": media.fps,
+                        "total_frames": media.total_frames,
+                        "duration": media.duration,
+                        "variable_frame_rate": media.variable_frame_rate,
+                    },
+                    "parameters": {
+                        "source_index_interval_seconds": 1.0,
+                        "minimum_confidence": 0.72,
+                        "color_invariant_structural_matching": True,
+                        "watermark_resistant_views": True,
+                        "mirrored_views_considered": True,
+                        "multi_reference_consensus": True,
+                    },
+                    "output": {"folder": output_dir},
+                }
+                Path(output_dir, "similar_scenes.json").write_text(
+                    json.dumps(payload, indent=2, ensure_ascii=False,
+                               allow_nan=False) + "\n",
+                    encoding="utf-8")
+                complete = True
+                return output_dir, exported_path_size(output_dir)
+            finally:
+                engine.finish_preview(
+                    show_final=not task.isInterruptionRequested())
+                if not complete:
+                    remove_owned_directory(engine._cut_output_dir, folder)
+
+        self.start_task(
+            work, lambda output, target=media:
+            self.export_finished(target, output),
+            f"Scenes cut: 0 / {len(results)}", preview_media=media,
+            done_label="Similar scenes exported")
 
     def _export_reconstruction_result(self, folder, media):
         unavailable = set(media.excluded_segments) | set(media.removed_segments)
@@ -11914,14 +12183,20 @@ class ScenespyApp(QMainWindow):
               not self.current_media.exported):
             # Pending results stay independent from automatic queue mode.
             label = "Export"
+            search_faces = bool(
+                self.current_media.mode == "search" and
+                self.current_media.search_action == "faces")
             enabled = (
+                any(event.enabled for event in self.current_media.faces)
+                if search_faces else
                 any(event.enabled for event in self.current_media.search_results)
                 if self.current_media.mode == "search" else
                 self._media_has_processable_frames(self.current_media))
             if not enabled:
                 disabled_reason = (
                     "Include at least one search result before exporting."
-                    if self.current_media.mode == "search" else
+                    if (self.current_media.mode == "search" and
+                        not search_faces) else
                     "Restore at least one timeline sequence before exporting.")
             button_style = "warning"
         elif (self.batch_mode and
@@ -12369,7 +12644,8 @@ class ScenespyApp(QMainWindow):
         media = self.current_media
         if not task or not media:
             return
-        if media.mode == "faces":
+        if (media.mode == "faces" or
+                (media.mode == "search" and media.search_action == "faces")):
             events = task.live_faces.get(media.media_id)
             if events is None:
                 return

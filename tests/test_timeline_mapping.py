@@ -3,7 +3,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from scenespy.frame_map import FrameMap
-from scenespy.project import CutEvent, FaceEvent, MediaItem
+from scenespy.project import (CutEvent, FaceEvent, MediaItem,
+                              SearchResultEvent)
 from scenespy.qt_app import (ScenespyApp, TimelineView, clip_preview_candidates,
                              clip_preview_frame,
                              face_event_source_frame,
@@ -879,6 +880,24 @@ class TimelineMappingTests(unittest.TestCase):
         self.assertEqual(candidates[0], 150)
         self.assertEqual(candidates[-1], 179)
         self.assertNotIn(500, candidates)
+
+    def test_similar_scene_cut_edits_update_export_interval(self):
+        result = SearchResultEvent(
+            "reference.mp4", 100, .91, end_frame=200)
+        media = MediaItem(
+            "video.mp4", 20, 24, 480, mode="search",
+            search_action="scene", search_results=[result])
+        host = SimpleNamespace(current_media=media)
+        start = CutEvent(
+            110, f"similar_scene:{result.event_id}:start")
+        end = CutEvent(
+            190, f"similar_scene:{result.event_id}:end")
+
+        ScenespyApp._sync_similar_scene_boundary(host, start)
+        ScenespyApp._sync_similar_scene_boundary(host, end)
+
+        self.assertEqual(result.frame, 110)
+        self.assertEqual(result.end_frame, 190)
 
     def test_rejected_face_candidate_is_mapped_as_disabled(self):
         engine = SimpleNamespace(

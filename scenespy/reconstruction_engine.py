@@ -706,6 +706,216 @@ class ReconstructionEngine:
             })
         return result
 
+    def find_similar_scenes(self, references, confidence=.72,
+                            maximum_results=80):
+        """Find temporal source regions supported by image/video references.
+
+        Each input remains an independent evidence group.  A video contributes
+        several observations, while agreement between separate inputs earns a
+        small consensus bonus.  This lets additional references strengthen a
+        visual concept without requiring every reference to contain identical
+        frames.
+        """
+        self._ensure_index()
+        groups = []
+        for reference_index, reference in enumerate(references, 1):
+            path = os.fspath(reference)
+            image = cv2.imread(path, cv2.IMREAD_COLOR)
+            descriptors = []
+            if image is not None:
+                descriptors.append(frame_descriptor(image))
+            else:
+                for seconds, frame in _sample_frames(
+                        path, 1.0, self.stop_cb,
+                        *self.preview_size):
+                    if self.preview_cb:
+                        self.preview_cb(frame, "target", seconds)
+                    descriptors.append(frame_descriptor(frame))
+                    if self.stop_cb and self.stop_cb():
+                        return []
+            if not descriptors:
+                raise ValueError(
+                    f"No visual frames could be read from reference: {path}")
+            # Very long reference videos can contain thousands of nearly
+            # duplicate descriptors.  A deterministic cap keeps comparison
+            # memory bounded while retaining the complete temporal span.
+            if len(descriptors) > 240:
+                indexes = np.linspace(
+                    0, len(descriptors) - 1, 240).round().astype(int)
+                descriptors = [descriptors[index] for index in indexes]
+            groups.append({
+                "path": path,
+                "descriptors": np.stack(descriptors).astype(np.float32),
+            })
+            if self.progress_cb:
+                self.progress_cb({
+                    "stage": "scene_reference",
+                    "current": reference_index,
+                    "total": len(references),
+                })
+        if not groups:
+            return []
+
+        source = self.source_descriptors.astype(np.float32)
+        group_scores = []
+        group_support = []
+        for group in groups:
+            scores = np.empty(len(source), dtype=np.float32)
+            support = np.empty(len(source), dtype=np.int32)
+            # Pairwise comparison expands across descriptor views.  Chunking
+            # source time keeps the temporary matrix under a fixed ceiling
+            # even for hour-long videos and hundreds of reference samples.
+            chunk_size = max(16, min(
+                128, 24_000 // max(1, len(group["descriptors"]))))
+            for start in range(0, len(source), chunk_size):
+                end = min(len(source), start + chunk_size)
+                pairwise = _pairwise_descriptor_scores(
+                    group["descriptors"], source[start:end])
+                chunk_scores = np.max(pairwise, axis=0)
+                scores[start:end] = chunk_scores
+                # Count distinct reference observations that independently
+                # support this source moment.
+                support[start:end] = np.sum(
+                    pairwise >= np.maximum(
+                        .68, chunk_scores[None, :] - .035), axis=0)
+                if self.stop_cb and self.stop_cb():
+                    return []
+            group_scores.append(scores)
+            group_support.append(support)
+        score_matrix = np.stack(group_scores)
+        support_matrix = np.stack(group_support)
+        ordered = np.sort(score_matrix, axis=0)
+        best = ordered[-1]
+        agreement = np.sum(score_matrix >= np.maximum(
+            .66, best[None, :] - .055), axis=0)
+        consensus_bonus = np.minimum(.06, np.maximum(
+            0, agreement - 1) * .025)
+        scores = np.minimum(1.0, best + consensus_bonus)
+        best_overall = float(np.max(scores))
+        if best_overall < float(confidence):
+            return []
+        threshold = max(float(confidence), min(.86, best_overall - .11))
+
+        active = np.flatnonzero(scores >= threshold)
+        if not len(active):
+            return []
+        timing = probe_video_timing(self.source)
+        groups_found = []
+        current = [int(active[0])]
+        max_gap = max(1.25, self.sample_interval * 2.25)
+        for index in active[1:]:
+            index = int(index)
+            if (self.source_times[index] -
+                    self.source_times[current[-1]] <= max_gap):
+                current.append(index)
+            else:
+                groups_found.append(current)
+                current = [index]
+        groups_found.append(current)
+
+        results = []
+        reference_bank = np.concatenate([
+            group["descriptors"] for group in groups], axis=0)
+        if len(reference_bank) > 240:
+            bank_indexes = np.linspace(
+                0, len(reference_bank) - 1, 240).round().astype(int)
+            reference_bank = reference_bank[bank_indexes]
+        refinement_fps = min(12.0, timing.fps)
+        for indexes in groups_found:
+            local_scores = scores[indexes]
+            peak_index = indexes[int(np.argmax(local_scores))]
+            start = max(0.0, float(self.source_times[indexes[0]]) -
+                        self.sample_interval * .5)
+            end = min(timing.duration,
+                      float(self.source_times[indexes[-1]]) +
+                      self.sample_interval * .5)
+            if end - start < max(.35, self.sample_interval * .5):
+                center = float(self.source_times[peak_index])
+                start = max(0.0, center - self.sample_interval * .5)
+                end = min(timing.duration, center + self.sample_interval * .5)
+            # Refine only a bounded neighborhood.  This gives frame-near
+            # boundaries without paying native-frame analysis over the whole
+            # source.  A lower hysteresis threshold keeps the complete shot
+            # around the strongest matching moment.
+            window_start = max(0.0, start - self.sample_interval * 1.5)
+            window_end = min(
+                timing.duration, end + self.sample_interval * 1.5)
+            refined = _window_descriptors(
+                self.source, window_start,
+                max(1.0 / refinement_fps, window_end - window_start),
+                refinement_fps, self.stop_cb)
+            if len(refined):
+                refined_scores = np.empty(len(refined), dtype=np.float32)
+                for chunk_start in range(0, len(refined), 32):
+                    chunk_end = min(len(refined), chunk_start + 32)
+                    pairwise = _pairwise_descriptor_scores(
+                        reference_bank, refined[chunk_start:chunk_end])
+                    refined_scores[chunk_start:chunk_end] = np.max(
+                        pairwise, axis=0)
+                expected_peak = int(round(
+                    (float(self.source_times[peak_index]) - window_start) *
+                    refinement_fps))
+                expected_peak = max(
+                    0, min(len(refined) - 1, expected_peak))
+                search_radius = max(1, int(round(
+                    self.sample_interval * 1.5 * refinement_fps)))
+                low = max(0, expected_peak - search_radius)
+                high = min(len(refined), expected_peak + search_radius + 1)
+                refined_peak = low + int(np.argmax(
+                    refined_scores[low:high]))
+                edge_threshold = max(.64, threshold - .08)
+                left = right = refined_peak
+                misses = 0
+                while left > 0:
+                    if refined_scores[left - 1] >= edge_threshold:
+                        misses = 0
+                    else:
+                        misses += 1
+                        if misses > 1:
+                            break
+                    left -= 1
+                misses = 0
+                while right + 1 < len(refined):
+                    if refined_scores[right + 1] >= edge_threshold:
+                        misses = 0
+                    else:
+                        misses += 1
+                        if misses > 1:
+                            break
+                    right += 1
+                start = max(0.0, window_start + left / refinement_fps)
+                end = min(timing.duration,
+                          window_start + (right + 1) / refinement_fps)
+                peak_index_score = float(refined_scores[refined_peak])
+            else:
+                peak_index_score = float(scores[peak_index])
+            contributing = [
+                groups[group_index]["path"]
+                for group_index in range(len(groups))
+                if score_matrix[group_index, peak_index] >= max(
+                    .66, best[peak_index] - .055)
+            ]
+            evidence = int(np.sum(support_matrix[:, peak_index]))
+            results.append({
+                "start_seconds": start,
+                "end_seconds": max(start + 1.0 / timing.fps, end),
+                "peak_seconds": float(self.source_times[peak_index]),
+                "confidence": max(
+                    float(scores[peak_index]), peak_index_score),
+                "reference_files": contributing,
+                "evidence_count": max(1, evidence),
+            })
+        results.sort(key=lambda item: (
+            -item["confidence"], item["start_seconds"]))
+        results = results[:max(1, int(maximum_results))]
+        results.sort(key=lambda item: item["start_seconds"])
+        if self.progress_cb:
+            self.progress_cb({
+                "stage": "scene_match", "current": len(results),
+                "total": len(self.source_times), "complete": True,
+            })
+        return results
+
     @staticmethod
     def _temporal_alignment(reference_times, candidate_rows,
                             continuity_weight=0.12):
