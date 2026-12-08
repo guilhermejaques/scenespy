@@ -76,6 +76,8 @@ CRASH_LOG_FILE = os.path.join(USER_DATA_DIR, "scenespy_crash.log")
 BIN_DIR = os.path.join(APP_DIR, "bin")
 RUNTIME_DIR = _runtime_dir()
 MODEL_FILE = os.path.join(APP_DIR, "models", "yolov8n-face.pt")
+SFACE_MODEL_FILE = os.path.join(
+    APP_DIR, "models", "face_recognition_sface_2021dec.onnx")
 AI_PACK_DIR = _ai_pack_dir()
 ASSETS_DIR = os.path.join(APP_DIR, "scenespy", "assets")
 FONT_DIR = os.path.join(ASSETS_DIR, "fonts")
@@ -395,7 +397,7 @@ def status_labels(mode):
         "audio": ("Audio regions", "Regions cut"),
         "interval": ("Segments total", "Segments cut"),
         "faces": ("Faces detected", "Faces saved"),
-        "reconstruction": ("Matches found", "Segments rebuilt"),
+        "reconstruction": ("Matches found", "Segments restored"),
         "search": ("Matches found", "Results saved"),
     }.get(mode, ("Items detected", "Items done"))
 

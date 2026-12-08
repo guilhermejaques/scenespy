@@ -31,7 +31,8 @@ automatically downloads and installs the runtime during setup:
 - AI face detection is offered as a large optional download and selected by
   default. When selected, the installer automatically chooses CPU, NVIDIA/CUDA,
   or Apple MPS for the current hardware. If deselected, the core app and FFmpeg
-  remain fully functional, but AI face detection is not installed.
+  remain fully functional, including Restoration and Search Engine; only AI
+  face detection is not installed.
 - Installers display approximately 1 GB for the core setup, up to 3 GB for the
   CPU AI runtime, and up to 6 GB for the NVIDIA/CUDA runtime.
 
@@ -236,3 +237,5 @@ Test the generated app outside the repository:
 4. Process a small video with `Every seconds`.
 5. Process a small video with `Scene detection`.
 6. Run `Detect faces` once to confirm Torch, Ultralytics, MediaPipe, and the model load.
+7. Run `Restoration` once with the AI feature deselected and confirm analysis,
+   preview, Target comparison, and MKV export all work.

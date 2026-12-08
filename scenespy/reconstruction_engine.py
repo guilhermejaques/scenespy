@@ -10,10 +10,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
@@ -25,7 +28,7 @@ from .shared import (CREATE_NO_WINDOW, external_process_env, ffmpeg_path,
                      unregister_child_process)
 
 
-INDEX_VERSION = 3
+INDEX_VERSION = 10
 SAMPLE_WIDTH = 160
 SAMPLE_HEIGHT = 90
 
@@ -35,6 +38,7 @@ class VisualMatch:
     reference_seconds: float
     source_seconds: float
     similarity: float
+    mirrored: bool = False
 
 
 @dataclass(frozen=True)
@@ -45,6 +49,7 @@ class ReconstructionSegment:
     source_end: float | None
     confidence: float
     matched: bool
+    mirrored: bool = False
 
 
 @dataclass(frozen=True)
@@ -158,28 +163,62 @@ def frame_descriptor(frame):
         int(height * .14):max(int(height * .78), int(height * .14) + 1),
         int(width * .10):max(int(width * .90), int(width * .10) + 1),
     ]
-    return np.stack((
-        _structural_descriptor(gray),
-        _structural_descriptor(borderless),
-        _structural_descriptor(safe_center),
-    )).astype(np.float32)
+    views = [gray, borderless, safe_center]
+    # Cross-scale windows let a tight crop in an edit match the corresponding
+    # smaller region of a wide source shot.  Anchors cover off-centre crops;
+    # descriptor comparison is cross-view rather than position-locked.
+    crop_fraction = .62
+    crop_height = max(8, round(height * crop_fraction))
+    crop_width = max(8, round(width * crop_fraction))
+    for y_ratio in (0.0, .5, 1.0):
+        top = round((height - crop_height) * y_ratio)
+        for x_ratio in (0.0, .5, 1.0):
+            left = round((width - crop_width) * x_ratio)
+            views.append(gray[
+                top:top + crop_height, left:left + crop_width])
+    descriptors = [_structural_descriptor(view) for view in views]
+    descriptors.extend(
+        _structural_descriptor(cv2.flip(view, 1)) for view in views)
+    return np.stack(descriptors).astype(np.float32)
+
+
+@lru_cache(maxsize=1)
+def _descriptor_signature():
+    """Fingerprint descriptor behavior so stale indexes cannot be reused."""
+    y, x = np.indices((96, 160), dtype=np.uint16)
+    fixture = np.stack((
+        (x * 7 + y * 3) % 256,
+        (x * 5 + y * 11 + (x // 9) * 17) % 256,
+        (x * 13 + y * 2 + (y // 7) * 29) % 256,
+    ), axis=2).astype(np.uint8)
+    # Quantization removes harmless last-bit differences from OpenCV's
+    # parallel floating-point reductions while preserving algorithm changes.
+    descriptor = np.rint(frame_descriptor(fixture) * 10_000).astype(np.int16)
+    return hashlib.sha256(
+        np.ascontiguousarray(descriptor).tobytes()).hexdigest()[:20]
 
 
 def descriptor_similarity(left, right):
     """Fuse full and protected views without weakening a clean full match."""
-    left = np.asarray(left, dtype=np.float32).reshape(3, -1)
-    right = np.asarray(right, dtype=np.float32).reshape(3, -1)
-    views = np.einsum("vd,vd->v", left, right)
-    protected = .30 * views[0] + .25 * views[1] + .45 * views[2]
-    return float(max(views[0], protected))
+    left = np.asarray(left, dtype=np.float32).reshape(len(left), -1)
+    right = np.asarray(right, dtype=np.float32).reshape(len(right), -1)
+    cross = float(np.max(left @ right.T))
+    aligned = np.einsum("vd,vd->v", left[:3], right[:3])
+    protected = .30 * aligned[0] + .25 * aligned[1] + .45 * aligned[2]
+    return float(max(cross, aligned[0], protected))
 
 
 def _pairwise_descriptor_scores(reference, source):
     if not len(reference) or not len(source):
         return np.empty((len(reference), len(source)), dtype=np.float32)
-    views = np.einsum("nvd,mvd->nmv", reference, source)
-    protected = .30 * views[:, :, 0] + .25 * views[:, :, 1] + .45 * views[:, :, 2]
-    return np.maximum(views[:, :, 0], protected).astype(np.float32)
+    views = np.einsum("nvd,mwd->nmvw", reference, source)
+    cross = np.max(views, axis=(2, 3))
+    aligned = np.einsum(
+        "nvd,mvd->nmv", reference[:, :3], source[:, :3])
+    protected = (.30 * aligned[:, :, 0] + .25 * aligned[:, :, 1] +
+                 .45 * aligned[:, :, 2])
+    return np.maximum.reduce((cross, aligned[:, :, 0], protected)).astype(
+        np.float32)
 
 
 def _confirmed_boundary_index(scores, entering, threshold=.78,
@@ -203,7 +242,7 @@ def _sample_frames(path, interval_seconds, stop_cb=None,
                    output_width=SAMPLE_WIDTH, output_height=SAMPLE_HEIGHT):
     native_cadence = interval_seconds is None
     interval = None if native_cadence else max(0.05, float(interval_seconds))
-    timing = probe_video_timing(path) if native_cadence else None
+    timing = probe_video_timing(path)
     output_width = max(16, int(output_width))
     output_height = max(16, int(output_height))
     frame_size = output_width * output_height * 3
@@ -235,7 +274,12 @@ def _sample_frames(path, interval_seconds, stop_cb=None,
                 break
             frame = np.frombuffer(raw, dtype=np.uint8).reshape(
                 output_height, output_width, 3)
-            seconds = (index / timing.fps if native_cadence else index * interval)
+            # FFmpeg's fps filter selects the native frame nearest the centre
+            # of each sampling window.  Store that frame's approximate PTS,
+            # not the window's left edge or centre: at a hard cut even half a
+            # native frame can seek into the following shot during rendering.
+            seconds = (index / timing.fps if native_cadence else max(
+                0.0, (index + .5) * interval - .5 / timing.fps))
             yield seconds, frame
             index += 1
         return_code = process.wait()
@@ -310,7 +354,9 @@ def _window_descriptors(path, start_seconds, duration_seconds, output_fps,
 def _source_identity(path):
     resolved = Path(path).resolve()
     stat = resolved.stat()
-    payload = f"{resolved}|{stat.st_size}|{stat.st_mtime_ns}|{INDEX_VERSION}"
+    payload = (
+        f"{resolved}|{stat.st_size}|{stat.st_mtime_ns}|{INDEX_VERSION}|"
+        f"{_descriptor_signature()}")
     return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -332,7 +378,9 @@ class ReconstructionEngine:
         if not self.cache_dir:
             return None
         key = _source_identity(self.source)
-        return self.cache_dir / f"reconstruction-{key}.npz"
+        cadence = f"{self.sample_interval:.6f}".rstrip("0").rstrip(".")
+        cadence = cadence.replace(".", "p")
+        return self.cache_dir / f"reconstruction-{key}-{cadence}s.npz"
 
     def build_index(self, force=False):
         cache = self._cache_path()
@@ -340,6 +388,8 @@ class ReconstructionEngine:
             try:
                 data = np.load(cache, allow_pickle=False)
                 if (int(data["version"]) == INDEX_VERSION and
+                        str(data["descriptor_signature"]) ==
+                        _descriptor_signature() and
                         abs(float(data["interval"]) - self.sample_interval) < 1e-9):
                     self.source_times = data["times"].astype(np.float64)
                     self.source_descriptors = data["descriptors"].astype(np.float32)
@@ -353,20 +403,44 @@ class ReconstructionEngine:
                 pass
 
         started = time.monotonic()
-        times, descriptors = [], []
-        for seconds, frame in _sample_frames(
-                self.source, self.sample_interval, self.stop_cb,
-                *self.preview_size):
-            if self.preview_cb:
-                self.preview_cb(frame, "source", seconds)
-            times.append(seconds)
+        times, descriptors, batch = [], [], []
+        worker_count = max(1, min(4, (os.cpu_count() or 2) - 1))
+
+        def describe(item):
+            seconds, frame = item
             descriptor_frame = cv2.resize(
                 frame, (SAMPLE_WIDTH, SAMPLE_HEIGHT),
                 interpolation=cv2.INTER_AREA)
-            descriptors.append(frame_descriptor(descriptor_frame))
-            if self.progress_cb and len(times) % 25 == 0:
+            return seconds, frame_descriptor(descriptor_frame)
+
+        def finish_batch(pool):
+            if not batch:
+                return
+            for seconds, descriptor in pool.map(describe, batch):
+                times.append(seconds)
+                descriptors.append(descriptor)
+            batch.clear()
+            if self.progress_cb:
                 self.progress_cb({"stage": "index", "frames": len(times),
                                   "elapsed": time.monotonic() - started})
+
+        # A small bounded batch lets OpenCV execute independent descriptors on
+        # several cores without retaining decoded video frames indefinitely.
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            for seconds, frame in _sample_frames(
+                    self.source, self.sample_interval, self.stop_cb,
+                    *self.preview_size):
+                if self.preview_cb:
+                    self.preview_cb(frame, "source", seconds)
+                batch.append((seconds, frame))
+                if len(batch) >= 16:
+                    finish_batch(pool)
+            if not (self.stop_cb and self.stop_cb()):
+                finish_batch(pool)
+        if self.stop_cb and self.stop_cb():
+            self.source_times = np.empty(0, dtype=np.float64)
+            self.source_descriptors = np.empty((0, 0), dtype=np.float32)
+            return 0
         if not descriptors:
             raise RuntimeError("No video frames were available for indexing")
         if self.progress_cb:
@@ -376,29 +450,64 @@ class ReconstructionEngine:
         self.source_times = np.asarray(times, dtype=np.float64)
         self.source_descriptors = np.stack(descriptors).astype(np.float32)
         if cache:
-            cache.parent.mkdir(parents=True, exist_ok=True)
             temporary = cache.with_suffix(".tmp.npz")
-            np.savez_compressed(
-                temporary, version=INDEX_VERSION, interval=self.sample_interval,
-                times=self.source_times, descriptors=self.source_descriptors)
-            os.replace(temporary, cache)
+            try:
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(
+                    temporary, version=INDEX_VERSION,
+                    interval=self.sample_interval,
+                    descriptor_signature=_descriptor_signature(),
+                    times=self.source_times,
+                    descriptors=self.source_descriptors)
+                os.replace(temporary, cache)
+            except OSError:
+                # The computed in-memory index remains fully usable when a
+                # read-only profile, antivirus or another process prevents
+                # cache persistence. A later run can simply rebuild it.
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return len(self.source_times)
 
     def _ensure_index(self):
         if not len(self.source_times):
             self.build_index()
 
-    def match_descriptor(self, descriptor, limit=5):
+    def match_descriptor(self, descriptor, limit=5, return_orientation=False):
         self._ensure_index()
-        descriptor = np.asarray(descriptor, dtype=np.float32).reshape(3, -1)
+        descriptor = np.asarray(descriptor, dtype=np.float32).reshape(
+            len(descriptor), -1)
         source = self.source_descriptors.reshape(
-            len(self.source_descriptors), 3, -1)
-        views = np.einsum("nvd,vd->nv", source, descriptor)
-        protected = .30 * views[:, 0] + .25 * views[:, 1] + .45 * views[:, 2]
-        scores = np.maximum(views[:, 0], protected)
+            len(self.source_descriptors), self.source_descriptors.shape[1], -1)
+        half = max(1, min(source.shape[1], descriptor.shape[0]) // 2)
+        normal_views = np.einsum(
+            "nvd,wd->nvw", source[:, :half], descriptor[:half])
+        mirrored_views = np.einsum(
+            "nvd,wd->nvw", source[:, :half], descriptor[half:half * 2])
+        normal_cross = np.max(normal_views, axis=(1, 2))
+        mirrored_cross = np.max(mirrored_views, axis=(1, 2))
+        aligned = np.einsum("nvd,vd->nv", source[:, :3], descriptor[:3])
+        protected = (.30 * aligned[:, 0] + .25 * aligned[:, 1] +
+                     .45 * aligned[:, 2])
+        normal_scores = np.maximum.reduce(
+            (normal_cross, aligned[:, 0], protected))
+        mirrored_aligned = np.einsum(
+            "nvd,vd->nv", source[:, :3], descriptor[half:half + 3])
+        mirrored_protected = (
+            .30 * mirrored_aligned[:, 0] +
+            .25 * mirrored_aligned[:, 1] +
+            .45 * mirrored_aligned[:, 2])
+        mirrored_scores = np.maximum.reduce((
+            mirrored_cross, mirrored_aligned[:, 0], mirrored_protected))
+        scores = np.maximum(normal_scores, mirrored_scores)
+        orientations = mirrored_scores > normal_scores
         count = max(1, min(int(limit), len(scores)))
         candidates = np.argpartition(scores, -count)[-count:]
         candidates = candidates[np.argsort(scores[candidates])[::-1]]
+        if return_orientation:
+            return [(float(self.source_times[index]), float(scores[index]),
+                     bool(orientations[index])) for index in candidates]
         return [(float(self.source_times[index]), float(scores[index]))
                 for index in candidates]
 
@@ -464,6 +573,139 @@ class ReconstructionEngine:
         best_time = round(best_time * timing.fps) / timing.fps
         return VisualMatch(0.0, best_time, best_score), best_score >= confidence
 
+    def find_images(self, images, confidence=.78, decisive=.94,
+                    max_results=12):
+        """Search several images while sharing the source index/full scan."""
+        queries = []
+        for image in images:
+            frame = cv2.imread(os.fspath(image), cv2.IMREAD_COLOR)
+            if frame is None:
+                raise ValueError(f"The search image could not be read: {image}")
+            descriptor = frame_descriptor(frame)
+            queries.append({
+                "path": os.fspath(image), "descriptor": descriptor,
+                "quick": descriptor[0], "candidates": [],
+            })
+        if not queries:
+            return []
+        self._ensure_index()
+        timing = probe_video_timing(self.source)
+        comparison_fps = min(60.0, timing.fps)
+
+        for query_index, query in enumerate(queries, 1):
+            coarse = self.match_descriptor(query["descriptor"], limit=64)
+            centers = []
+            for seconds, _score in coarse:
+                if all(abs(seconds - existing) >= self.sample_interval * 1.25
+                       for existing in centers):
+                    centers.append(seconds)
+                if len(centers) >= 20:
+                    break
+            for center in centers:
+                start = max(0.0, center - self.sample_interval)
+                window = _window_descriptors(
+                    self.source, start, self.sample_interval * 2.0,
+                    comparison_fps, self.stop_cb)
+                for index, candidate_descriptor in enumerate(window):
+                    seconds = start + index / comparison_fps
+                    score = descriptor_similarity(
+                        candidate_descriptor, query["descriptor"])
+                    query["candidates"].append((seconds, score))
+                if self.stop_cb and self.stop_cb():
+                    return []
+            if self.progress_cb:
+                self.progress_cb({
+                    "stage": "image_refine", "current": query_index,
+                    "total": len(queries),
+                })
+
+        unresolved = [
+            query for query in queries
+            if not query["candidates"] or
+            max(score for _seconds, score in query["candidates"]) < decisive]
+        if unresolved:
+            frame_count = 0
+            gate = min(.78, float(confidence) - .12)
+            for seconds, source_frame in _sample_frames(
+                    self.source, None, self.stop_cb):
+                if self.preview_cb:
+                    self.preview_cb(source_frame, "source", seconds)
+                gray = cv2.cvtColor(source_frame, cv2.COLOR_BGR2GRAY)
+                quick = _structural_descriptor(gray)
+                plausible = []
+                for query in unresolved:
+                    quick_score = float(quick @ query["quick"])
+                    if quick_score >= gate:
+                        plausible.append(query)
+                if plausible:
+                    descriptor = frame_descriptor(source_frame)
+                    for query in plausible:
+                        query["candidates"].append((
+                            seconds, descriptor_similarity(
+                                descriptor, query["descriptor"])))
+                frame_count += 1
+                if frame_count % 2000 == 0:
+                    for query in unresolved:
+                        if len(query["candidates"]) > 2000:
+                            query["candidates"] = sorted(
+                                query["candidates"],
+                                key=lambda item: item[1], reverse=True)[:1000]
+                if self.progress_cb and frame_count % 120 == 0:
+                    self.progress_cb({
+                        "stage": "image_scan", "frames": frame_count,
+                        "seconds": seconds,
+                    })
+                if self.stop_cb and self.stop_cb():
+                    return []
+
+        result = []
+        # Neighboring frames are alternatives for one occurrence, not a row
+        # of duplicate timeline results. Distinct matches remain separated.
+        minimum_separation = max(1.0 / timing.fps, .75)
+        for query in queries:
+            by_frame = {}
+            for seconds, score in query["candidates"]:
+                frame = max(0, min(
+                    timing.total_frames - 1, round(seconds * timing.fps)))
+                previous = by_frame.get(frame)
+                if previous is None or score > previous:
+                    by_frame[frame] = float(score)
+            ranked = sorted(
+                ((frame / timing.fps, score) for frame, score in by_frame.items()),
+                key=lambda item: item[1], reverse=True)
+            best_score = ranked[0][1] if ranked else 0.0
+            floor = max(float(confidence), best_score - .015)
+            selected = []
+            for seconds, score in ranked:
+                if score < floor:
+                    break
+                if any(abs(seconds - item[0]) < minimum_separation
+                       for item in selected):
+                    continue
+                selected.append((seconds, score))
+                if len(selected) >= max(1, int(max_results)):
+                    break
+            if not selected and ranked:
+                selected.append(ranked[0])
+            matches = []
+            for seconds, score in selected:
+                alternatives = [
+                    {"seconds": candidate_seconds,
+                     "similarity": candidate_score}
+                    for candidate_seconds, candidate_score in ranked
+                    if (abs(candidate_seconds - seconds) <= .75 and
+                        candidate_score >= score - .04)
+                ][:15]
+                matches.append({
+                    "seconds": seconds, "similarity": score,
+                    "alternatives": alternatives,
+                })
+            result.append({
+                "query": query["path"], "best_similarity": best_score,
+                "matches": matches,
+            })
+        return result
+
     @staticmethod
     def _temporal_alignment(reference_times, candidate_rows,
                             continuity_weight=0.12):
@@ -471,7 +713,7 @@ class ReconstructionEngine:
         if not candidate_rows:
             return []
         paths = []
-        scores = np.asarray([score for _time, score in candidate_rows[0]],
+        scores = np.asarray([candidate[1] for candidate in candidate_rows[0]],
                             dtype=np.float64)
         paths.append(np.full(len(scores), -1, dtype=np.int32))
         for row_index in range(1, len(candidate_rows)):
@@ -481,9 +723,11 @@ class ReconstructionEngine:
                 0.001, reference_times[row_index] - reference_times[row_index - 1])
             next_scores = np.empty(len(current), dtype=np.float64)
             parents = np.empty(len(current), dtype=np.int32)
-            for current_index, (current_time, appearance) in enumerate(current):
+            for current_index, candidate in enumerate(current):
+                current_time, appearance = candidate[:2]
                 transitions = []
-                for previous_index, (previous_time, _score) in enumerate(previous):
+                for previous_index, previous_candidate in enumerate(previous):
+                    previous_time = previous_candidate[0]
                     delta_error = abs((current_time - previous_time) - reference_delta)
                     continuity = np.exp(-delta_error / max(reference_delta, 0.25))
                     transitions.append(scores[previous_index] +
@@ -514,13 +758,14 @@ class ReconstructionEngine:
                 frame, (SAMPLE_WIDTH, SAMPLE_HEIGHT),
                 interpolation=cv2.INTER_AREA)
             candidate_rows.append(self.match_descriptor(
-                frame_descriptor(descriptor_frame), limit=candidate_limit))
+                frame_descriptor(descriptor_frame), limit=candidate_limit,
+                return_orientation=True))
             if self.progress_cb:
                 self.progress_cb({"stage": "match", "frames": len(reference_times),
                                   "reference_seconds": seconds})
         aligned = self._temporal_alignment(reference_times, candidate_rows)
-        return [VisualMatch(reference_time, source_time, score)
-                for reference_time, (source_time, score)
+        return [VisualMatch(reference_time, source_time, score, mirrored)
+                for reference_time, (source_time, score, mirrored)
                 in zip(reference_times, aligned)]
 
     def refine_boundary(self, reference, reference_center, source_center,
@@ -602,12 +847,27 @@ class ReconstructionEngine:
         timing = probe_video_timing(reference)
         source_timing = probe_video_timing(self.source)
         refined = []
-        total_edges = sum(2 for item in coarse if item.matched)
+        def refinement_safe(item):
+            if not item.matched:
+                return False
+            reference_span = max(
+                1e-9, item.reference_end - item.reference_start)
+            source_span = max(0.0, item.source_end - item.source_start)
+            speed = source_span / reference_span
+            # Boundary refinement follows a frame-by-frame diagonal.  Outside
+            # this range the coarse dense samples are more truthful than a
+            # forced 1x refinement of an accelerated or frozen edit.
+            return .72 <= speed <= 1.40
+
+        total_edges = sum(2 for item in coarse if refinement_safe(item))
         completed_edges = 0
         for item in coarse:
             if self.stop_cb and self.stop_cb():
                 return []
             if not item.matched:
+                refined.append(item)
+                continue
+            if not refinement_safe(item):
                 refined.append(item)
                 continue
             start_reference, start_source, start_quality = self.refine_boundary(
@@ -636,7 +896,8 @@ class ReconstructionEngine:
             refined.append(ReconstructionSegment(
                 start_reference, end_reference, start_source, end_source,
                 min(1.0, max(item.confidence,
-                             (start_quality + end_quality) / 2.0)), True))
+                             (start_quality + end_quality) / 2.0)), True,
+                item.mirrored))
 
         # Every pair shares one reference boundary. Resolve tiny discrepancies
         # once so the final edit has neither overlaps nor missing duration.
@@ -663,20 +924,26 @@ class ReconstructionEngine:
             if item.matched:
                 # Preserve the refined source cadence when a shared boundary
                 # moved by a fraction of a frame during reconciliation.
-                source_start += start - item.reference_start
-                source_end += end - item.reference_end
+                reference_span = max(
+                    1e-9, item.reference_end - item.reference_start)
+                speed = max(
+                    0.0, (item.source_end - item.source_start) /
+                    reference_span)
+                source_start += (start - item.reference_start) * speed
+                source_end += (end - item.reference_end) * speed
                 source_start = round(
                     source_start * source_timing.fps) / source_timing.fps
                 source_end = round(
                     source_end * source_timing.fps) / source_timing.fps
             complete.append(ReconstructionSegment(
                 start, end, source_start, source_end,
-                item.confidence, item.matched))
+                item.confidence, item.matched, item.mirrored))
         return complete
 
     @staticmethod
     def matches_to_segments(matches, interval_seconds=1.0,
-                            minimum_similarity=0.78):
+                            minimum_similarity=0.78,
+                            isolated_similarity=0.96):
         """Convert coarse matches into found ranges and black-fill gaps."""
         if not matches:
             return []
@@ -684,27 +951,57 @@ class ReconstructionEngine:
         segments = []
         current = [matches[0]]
 
-        def compatible(previous, match):
+        def compatible(group, match):
+            previous = group[-1]
             if previous.similarity < minimum_similarity or match.similarity < minimum_similarity:
                 return (previous.similarity < minimum_similarity and
                         match.similarity < minimum_similarity)
             reference_delta = match.reference_seconds - previous.reference_seconds
             source_delta = match.source_seconds - previous.source_seconds
-            return abs(source_delta - reference_delta) <= max(1.5, interval * 1.75)
+            if previous.mirrored != match.mirrored or reference_delta <= 0:
+                return False
+            speed = source_delta / reference_delta
+            if not (-.15 <= speed <= 12.0):
+                return False
+            previous_speeds = []
+            for left, right in zip(group, group[1:]):
+                delta_reference = right.reference_seconds - left.reference_seconds
+                if delta_reference > 0:
+                    previous_speeds.append(
+                        (right.source_seconds - left.source_seconds) /
+                        delta_reference)
+            if not previous_speeds:
+                return True
+            typical = float(np.median(previous_speeds[-4:]))
+            tolerance = max(.65, abs(typical) * .55)
+            return abs(speed - typical) <= tolerance
 
         def finish(group):
-            found = all(item.similarity >= minimum_similarity for item in group)
+            found = (
+                all(item.similarity >= minimum_similarity for item in group) and
+                (len(group) > 1 or
+                 group[0].similarity >= isolated_similarity))
             confidence = float(np.median([item.similarity for item in group]))
+            source_end = None
+            if found:
+                source_steps = [
+                    right.source_seconds - left.source_seconds
+                    for left, right in zip(group, group[1:])
+                    if right.source_seconds >= left.source_seconds]
+                tail_step = (float(np.median(source_steps[-4:]))
+                             if source_steps else interval)
+                source_end = group[-1].source_seconds + max(.001, tail_step)
             return ReconstructionSegment(
                 reference_start=group[0].reference_seconds,
                 reference_end=group[-1].reference_seconds + interval,
                 source_start=group[0].source_seconds if found else None,
-                source_end=(group[-1].source_seconds + interval) if found else None,
+                source_end=source_end,
                 confidence=confidence,
-                matched=found)
+                matched=found,
+                mirrored=bool(group[0].mirrored) if found else False)
 
         for match in matches[1:]:
-            if compatible(current[-1], match):
+            if compatible(current, match):
                 current.append(match)
             else:
                 segments.append(finish(current))
@@ -731,6 +1028,68 @@ class ReconstructionEngine:
         return [start + int(index * ratio + Fraction(1, 2))
                 for index in range(count)]
 
+    @staticmethod
+    def restoration_encoder_attempts(accelerator):
+        """Return quality options with a guaranteed software fallback."""
+        requested = str(accelerator or "cpu").lower()
+        hardware = {
+            "nvidia": ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "19",
+                       "-rc", "vbr", "-b:v", "0", "-spatial_aq", "1",
+                       "-temporal_aq", "1", "-rc-lookahead", "20"],
+            "amd": ["-c:v", "h264_amf", "-quality", "balanced",
+                    "-rc", "vbr_peak"],
+            "intel": ["-c:v", "h264_qsv", "-preset", "medium",
+                      "-global_quality", "20"],
+            "apple": ["-c:v", "h264_videotoolbox", "-q:v", "65"],
+        }.get(requested)
+        # x264 otherwise scales its worker pool to every logical core.  The
+        # reconstruction filter graph already has independent work to do, so
+        # keeping the encoder pool bounded preserves UI/system responsiveness.
+        software = ["-c:v", "libx264", "-crf", "16", "-preset", "medium",
+                    "-tune", "film", "-threads", "4"]
+        return [hardware, software] if hardware else [software]
+
+    @staticmethod
+    def ensure_render_space(reference, output):
+        """Fail before expensive work when the destination cannot hold a render."""
+        destination = Path(output).resolve()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            reference_bytes = Path(reference).stat().st_size
+        except OSError:
+            reference_bytes = 0
+        # CRF output varies considerably with motion/noise. Reserve twice the
+        # target size (at least 512 MiB) plus 1 GiB for muxing, filesystem and
+        # application headroom instead of discovering a full disk at 82%.
+        estimated_output = max(512 * 1024 ** 2, reference_bytes * 2)
+        required = estimated_output + 1024 ** 3
+        available = shutil.disk_usage(destination.parent).free
+        if available < required:
+            raise RuntimeError(
+                "Insufficient disk space for Restoration. "
+                f"The destination has {available / 1024 ** 3:.2f} GB free; "
+                f"at least {required / 1024 ** 3:.2f} GB is required. "
+                f"Free space or move the Scenespy cache/output from "
+                f"{destination.parent}.")
+        return required, available
+
+    @staticmethod
+    def precision_pass_supported(matches, audio_matches=()):
+        """Require broad audio or visual evidence before dense indexing."""
+        if any(
+                float(item.get("similarity") or 0) >= .82 and
+                float(item.get("coverage") or 0) >= .80
+                for item in (audio_matches or ())):
+            return True
+        similarities = np.asarray(
+            [item.similarity for item in (matches or ())], dtype=np.float32)
+        if len(similarities) < 8:
+            return False
+        strong = int(np.count_nonzero(similarities >= .88))
+        return bool(
+            strong >= max(4, int(np.ceil(len(similarities) * .20))) and
+            float(np.quantile(similarities, .75)) >= .88)
+
     def export_reconstruction(self, reference, segments, output,
                               accelerator="cpu"):
         """Render a gap-complete reconstruction using no frame interpolation."""
@@ -742,58 +1101,82 @@ class ReconstructionEngine:
             raise RuntimeError("The reference video resolution is unavailable")
         destination = Path(output).resolve()
         destination.parent.mkdir(parents=True, exist_ok=True)
+        self.ensure_render_space(reference, destination)
         temporary = destination.with_name(
             f".{destination.stem}.{hashlib.sha256(os.urandom(16)).hexdigest()[:12]}.part"
             f"{destination.suffix or '.mp4'}")
-        encoder = {
-            "nvidia": "h264_nvenc", "amd": "h264_amf",
-            "intel": "h264_qsv", "apple": "h264_videotoolbox",
-        }.get(str(accelerator).lower(), "libx264")
+        filter_script = temporary.with_suffix(temporary.suffix + ".filters.txt")
         width, height = reference_timing.width, reference_timing.height
         fps = reference_timing.fps
         filters, labels = [], []
-        for index, item in enumerate(items):
-            duration = max(0.0, item.reference_end - item.reference_start)
-            label = f"v{index}"
+        total_output_frames = max(
+            1, int(reference_timing.total_frames or
+                   round(reference_timing.duration * fps)))
+        previous_end_frame = 0
+        for item_index, item in enumerate(items):
+            start_frame = previous_end_frame
+            end_frame = (total_output_frames if item_index == len(items) - 1
+                         else max(start_frame, min(
+                             total_output_frames,
+                             round(item.reference_end * fps))))
+            previous_end_frame = end_frame
+            frame_count = end_frame - start_frame
+            if frame_count <= 0:
+                continue
+            duration = frame_count / fps
+            label = f"v{len(labels)}"
             labels.append(f"[{label}]")
             if item.matched:
                 source_duration = max(
                     1e-9, float(item.source_end) - float(item.source_start))
                 time_scale = duration / source_duration
+                orientation_filter = "hflip," if item.mirrored else ""
                 filters.append(
                     f"[0:v]trim=start={item.source_start:.9f}:end={item.source_end:.9f},"
                     f"setpts={time_scale:.12f}*(PTS-STARTPTS),"
+                    f"{orientation_filter}"
                     f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
                     f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
                     f"fps={fps:.12f},"
-                    f"tpad=stop_mode=clone:stop_duration={duration:.9f},"
-                    f"trim=duration={duration:.9f},setpts=PTS-STARTPTS[{label}]"
+                    f"tpad=stop_mode=clone:stop_duration={duration + 1 / fps:.9f},"
+                    f"trim=end_frame={frame_count},setpts=PTS-STARTPTS[{label}]"
                 )
             else:
                 filters.append(
                     f"color=c=black:s={width}x{height}:r={fps:.12f}:"
-                    f"d={duration:.9f}[{label}]"
+                    f"d={duration + 1 / fps:.9f},trim=end_frame={frame_count},"
+                    f"setpts=PTS-STARTPTS[{label}]"
                 )
+        if not labels:
+            raise RuntimeError("The reconstruction has no output video frames")
         filters.append(
             "".join(labels) +
             f"concat=n={len(labels)}:v=1:a=0,"
-            f"trim=duration={reference_timing.duration:.9f},"
+            f"trim=end_frame={total_output_frames},"
             "setpts=PTS-STARTPTS[vout]")
-        command = [
-            ffmpeg_path(), "-y", "-v", "error", "-i", self.source,
-            "-i", str(reference), "-filter_complex", ";".join(filters),
+        filter_script.write_text(";".join(filters), encoding="utf-8")
+        command_base = [
+            ffmpeg_path(), "-y", "-v", "error",
+            # A graph with hundreds of trim/scale branches can otherwise
+            # create a thread pool per branch (observed at >1,400 threads).
+            # Two graph workers retain useful parallelism while bounding RAM
+            # and preventing the desktop from becoming unresponsive.
+            "-filter_complex_threads", "2", "-i", self.source,
+            "-i", str(reference), "-filter_complex_script", str(filter_script),
             "-map", "[vout]",
         ]
         if reference_timing.has_audio:
             # The edit is authoritative: preserve every one of its audio
             # tracks, their order and metadata, including over black gaps.
-            command += ["-map", "1:a?", "-c:a", "copy", "-map_metadata", "1"]
-        command += [
-            "-c:v", encoder, "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart", "-shortest",
-            "-progress", "pipe:1", "-nostats", str(temporary),
-        ]
-        try:
+            command_base += [
+                "-map", "1:a?", "-c:a", "copy", "-map_metadata", "1"]
+
+        def run_export(codec_options):
+            command = [
+                *command_base, *codec_options, "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart",
+                "-progress", "pipe:1", "-nostats", str(temporary),
+            ]
             creationflags = CREATE_NO_WINDOW
             if os.name == "nt":
                 creationflags |= 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
@@ -807,8 +1190,12 @@ class ReconstructionEngine:
                 while True:
                     if self.stop_cb and self.stop_cb():
                         process.terminate()
-                        process.wait(timeout=3)
-                        return None
+                        try:
+                            process.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                        return None, []
                     raw = process.stdout.readline()
                     if not raw:
                         if process.poll() is not None:
@@ -832,19 +1219,34 @@ class ReconstructionEngine:
                             "drop_frames=", "speed=", "progress=")):
                         output_lines.append(line)
                         output_lines = output_lines[-80:]
-                return_code = process.wait()
+                return process.wait(), output_lines
             finally:
                 unregister_child_process(process)
                 try:
                     process.stdout.close()
                 except Exception:
                     pass
-            if return_code:
-                if self.stop_cb and self.stop_cb():
+
+        try:
+            failures = []
+            attempts = self.restoration_encoder_attempts(accelerator)
+            for attempt_index, codec_options in enumerate(attempts):
+                temporary.unlink(missing_ok=True)
+                return_code, output_lines = run_export(codec_options)
+                if return_code is None:
                     return None
+                if return_code == 0 and temporary.is_file() and temporary.stat().st_size:
+                    break
+                failures.append("\n".join(output_lines).strip())
+                if attempt_index + 1 < len(attempts) and self.progress_cb:
+                    self.progress_cb({
+                        "stage": "render_fallback", "accelerator": "cpu",
+                        "reason": failures[-1],
+                    })
+            else:
                 raise RuntimeError(
-                    "\n".join(output_lines).strip() or
-                    "FFmpeg could not export the reconstruction")
+                    next((message for message in reversed(failures) if message),
+                         "FFmpeg could not export the restoration"))
             if self.progress_cb:
                 self.progress_cb({
                     "stage": "render", "seconds": reference_timing.duration,
@@ -856,6 +1258,10 @@ class ReconstructionEngine:
         finally:
             try:
                 temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                filter_script.unlink(missing_ok=True)
             except OSError:
                 pass
 

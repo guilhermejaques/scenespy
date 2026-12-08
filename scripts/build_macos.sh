@@ -13,6 +13,10 @@ if [[ ! -f models/yolov8n-face.pt ]]; then
   echo "Missing models/yolov8n-face.pt" >&2
   exit 1
 fi
+if [[ ! -f models/face_recognition_sface_2021dec.onnx ]]; then
+  echo "Missing models/face_recognition_sface_2021dec.onnx" >&2
+  exit 1
+fi
 
 "$PYTHON" scripts/install_build_dependencies.py
 rm -rf build dist release/Scenespy-macos

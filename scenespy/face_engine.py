@@ -79,7 +79,8 @@ class FaceDetectionEngine:
     def __init__(self, video, output, logbox=None, progressbar=None,
                  previewer=None, profile="Normal", accel="cpu", preview_enabled=True,
                  reset_frames=None, keep_rejected=False, face_callback=None,
-                 pipeline_timings=None):
+                 pipeline_timings=None, identity_images=None,
+                 identity_threshold=0.45):
         self.video = video
         self.output = output
         self.log = logbox
@@ -106,6 +107,11 @@ class FaceDetectionEngine:
         self._face_candidates = []
         self._output_dir = None
         self._stage_timings = dict(pipeline_timings or {})
+        self.identity_images = [
+            os.path.abspath(path) for path in (identity_images or []) if path]
+        self.identity_threshold = float(identity_threshold)
+        self.identity_references = []
+        self.face_recognizer = None
 
         self.device = None
         self.model = None
@@ -134,6 +140,10 @@ class FaceDetectionEngine:
 
         self.last_preview = 0
         self._cap = None
+
+    @property
+    def identity_mode(self):
+        return bool(self.identity_images)
 
     def _publish_face_candidate(self, metadata):
         """Publish one finalized track without making UI failures fatal."""
@@ -220,6 +230,99 @@ class FaceDetectionEngine:
             self.mp_face = mp.solutions.face_mesh.FaceMesh(
                 static_image_mode=False, max_num_faces=2, refine_landmarks=True,
                 min_detection_confidence=0.5, min_tracking_confidence=0.5)
+        if self.identity_mode:
+            if not os.path.isfile(SFACE_MODEL_FILE):
+                raise RuntimeError(
+                    "Find Faces requires the bundled SFace recognition model.\n\n"
+                    f"Missing file: {SFACE_MODEL_FILE}")
+            self.face_recognizer = cv2.FaceRecognizerSF.create(
+                SFACE_MODEL_FILE, "")
+            self.identity_references = self._load_identity_references()
+            if not self.identity_references:
+                raise RuntimeError(
+                    "No clear face was found in the selected reference images.")
+
+    @staticmethod
+    def _recognition_crop(face):
+        """Normalize a detected face without stretching its geometry."""
+        if face is None or face.size == 0:
+            return None
+        height, width = face.shape[:2]
+        side = max(height, width)
+        canvas = np.zeros((side, side, 3), dtype=np.uint8)
+        y = (side - height) // 2
+        x = (side - width) // 2
+        canvas[y:y + height, x:x + width] = face
+        return cv2.resize(canvas, (112, 112), interpolation=(
+            cv2.INTER_AREA if side > 112 else cv2.INTER_CUBIC))
+
+    def _identity_feature(self, face):
+        normalized = self._recognition_crop(face)
+        if normalized is None or self.face_recognizer is None:
+            return None
+        try:
+            feature = self.face_recognizer.feature(normalized)
+            norm = float(np.linalg.norm(feature))
+            return feature / norm if norm > 1e-8 else None
+        except Exception:
+            return None
+
+    def _load_identity_references(self):
+        references = []
+        for path in self.identity_images:
+            image = cv2.imread(path)
+            if image is None or image.size == 0:
+                continue
+            results = self.model.predict(
+                image, conf=0.22, iou=0.45, imgsz=800,
+                device=self.device, half=self.device.startswith("cuda"),
+                verbose=False)[0]
+            candidates = []
+            for index, box in enumerate(results.boxes.xyxy):
+                x1, y1, x2, y2 = map(int, box.squeeze().tolist())
+                x1, y1 = max(0, x1), max(0, y1)
+                x2, y2 = min(image.shape[1], x2), min(image.shape[0], y2)
+                face = image[y1:y2, x1:x2]
+                if face.size == 0:
+                    continue
+                confidence = 1.0
+                try:
+                    confidence = float(results.boxes.conf[index].item())
+                except Exception:
+                    pass
+                area = max(1, (x2 - x1) * (y2 - y1))
+                candidates.append((area * confidence, face))
+            if not candidates:
+                continue
+            _score, face = max(candidates, key=lambda item: item[0])
+            feature = self._identity_feature(face)
+            if feature is not None:
+                references.append({"file": path, "feature": feature})
+        return references
+
+    def _identity_match(self, track):
+        scored = []
+        for sample in track.get("identity_samples", []):
+            feature = self._identity_feature(sample[1])
+            if feature is None:
+                continue
+            for reference in self.identity_references:
+                similarity = float(np.dot(feature.reshape(-1),
+                                          reference["feature"].reshape(-1)))
+                scored.append((similarity, reference["file"]))
+        if not scored:
+            return None
+        scored.sort(reverse=True)
+        best_score, best_file = scored[0]
+        # One exceptionally strong observation is sufficient. Near the normal
+        # threshold, require corroboration from another video observation.
+        corroborated = any(
+            score >= self.identity_threshold - 0.03
+            for score, _path in scored[1:])
+        if not (best_score >= self.identity_threshold + 0.05 or
+                (best_score >= self.identity_threshold and corroborated)):
+            return None
+        return best_score, best_file
 
     def stop(self):
         self._stop = True
@@ -502,6 +605,8 @@ class FaceDetectionEngine:
             "best_frame": int(frame_idx),
             "recent_candidates": [candidate],
             "review_candidates": [candidate],
+            "identity_samples": [(float(detection["quality"]),
+                                  detection["face_raw"].copy())],
         }
 
     def _update_face_track(self, track, detection, ttl_frames, min_lm_frames, frame_idx, fps):
@@ -536,11 +641,19 @@ class FaceDetectionEngine:
         if detection.get("landmarks_valid") or (
                 track["frames"] >= min_lm_frames and self._valid_landmarks(detection["face_raw"])):
             track["valid"] = min(track["valid"] + 1, track["frames"])
+        samples = track.setdefault("identity_samples", [])
+        samples.append((float(detection["quality"]),
+                        detection["face_raw"].copy()))
+        samples.sort(key=lambda item: item[0], reverse=True)
+        del samples[5:]
 
     def _save_face_track_if_valid(self, track, outdir, min_required, cfg):
         has_enough_frames = track["frames"] >= min_required
         passes_gate = self._track_passes_face_gate(track, cfg)
         accepted = bool(has_enough_frames and passes_gate and track.get("face") is not None)
+        identity_match = self._identity_match(track) if self.identity_mode else None
+        if self.identity_mode:
+            accepted = bool(accepted and identity_match is not None)
         if accepted:
             fname = f"face_{self.done + 1}.png"
             path = os.path.join(outdir, fname)
@@ -548,11 +661,15 @@ class FaceDetectionEngine:
                 self.done += 1
                 metadata = self._face_metadata(track, fname)
                 metadata.update(accepted=True, rejection_reason="")
+                if identity_match is not None:
+                    metadata.update(
+                        identity_similarity=round(identity_match[0], 6),
+                        identity_query=identity_match[1])
                 self._saved_faces.append(metadata)
                 self._face_candidates.append(metadata)
                 self._publish_face_candidate(metadata)
                 return
-        if not self.keep_rejected:
+        if not self.keep_rejected or self.identity_mode:
             return
         reason = ("Insufficient duration" if not has_enough_frames else
                   "Automatic quality filter" if not passes_gate else
@@ -579,6 +696,7 @@ class FaceDetectionEngine:
                     pass
             self.mp_face = None
             self.model = None
+            self.face_recognizer = None
             self.torch = None
             self.device = None
             return False
@@ -837,6 +955,7 @@ class FaceDetectionEngine:
                 except Exception:
                     pass
             self.model = None
+            self.face_recognizer = None
             if self.mp_face:
                 try:
                     self.mp_face.close()

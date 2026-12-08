@@ -23,6 +23,29 @@ def _runtime_selftest():
     raise SystemExit(1 if failed else 0)
 
 
+def _restoration_selftest():
+    """Exercise the non-AI numerical runtime included in every app build."""
+    import cv2
+    import numpy as np
+
+    from .reconstruction_audio import spectral_fingerprint, WINDOW_SAMPLES
+    from .reconstruction_engine import descriptor_similarity, frame_descriptor
+
+    frame = np.zeros((90, 160, 3), dtype=np.uint8)
+    cv2.rectangle(frame, (18, 12), (92, 75), (40, 180, 230), -1)
+    descriptor = frame_descriptor(frame)
+    if descriptor.shape[0] != 24:
+        raise RuntimeError("Restoration visual descriptor self-test failed")
+    mirrored = frame_descriptor(cv2.flip(frame, 1))
+    if descriptor_similarity(descriptor, mirrored) < .99:
+        raise RuntimeError("Restoration mirror matching self-test failed")
+    samples = np.sin(
+        2 * np.pi * 220 * np.arange(WINDOW_SAMPLES) / 8000.0).astype(
+            np.float32)
+    if not np.isfinite(spectral_fingerprint(samples)).all():
+        raise RuntimeError("Restoration audio fingerprint self-test failed")
+
+
 def main():
     install_crash_logging()
     configure_linux_virtual_machine_graphics()
@@ -36,11 +59,12 @@ def main():
         # main-window construction without requiring FFmpeg or a display. The
         # release jobs run this before an installer can be published.
         window = ScenespyApp()
+        _restoration_selftest()
         if window.menuBar().isNativeMenuBar():
             print("Application self-test failed: native menu bar is enabled.",
                   file=sys.stderr)
             raise SystemExit(1)
-        print("Scenespy packaged application self-test passed.")
+        print("Scenespy packaged application and Restoration self-test passed.")
         window.deleteLater()
         application.processEvents()
         raise SystemExit(0)

@@ -1,4 +1,7 @@
 import unittest
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import cv2
@@ -23,7 +26,7 @@ class ReconstructionDescriptorTests(unittest.TestCase):
 
     def test_descriptor_is_normalized(self):
         descriptor = frame_descriptor(self.sample_frame())
-        self.assertEqual(descriptor.shape[0], 3)
+        self.assertEqual(descriptor.shape[0], 24)
         for view in descriptor:
             self.assertAlmostEqual(float(np.linalg.norm(view)), 1.0, places=5)
 
@@ -50,6 +53,23 @@ class ReconstructionDescriptorTests(unittest.TestCase):
         similarity = descriptor_similarity(
             frame_descriptor(original), frame_descriptor(overlaid))
         self.assertGreater(similarity, 0.94)
+
+    def test_descriptor_matches_letterboxed_source_to_tight_edit_crop(self):
+        original = self.sample_frame()
+        letterboxed = cv2.copyMakeBorder(
+            original, 70, 70, 0, 0, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+        tight = original[55:305, 80:560]
+        tight = cv2.resize(tight, (640, 360), interpolation=cv2.INTER_LINEAR)
+        similarity = descriptor_similarity(
+            frame_descriptor(letterboxed), frame_descriptor(tight))
+        self.assertGreater(similarity, 0.82)
+
+    def test_descriptor_is_invariant_to_horizontal_mirroring(self):
+        original = self.sample_frame()
+        mirrored = cv2.flip(original, 1)
+        similarity = descriptor_similarity(
+            frame_descriptor(original), frame_descriptor(mirrored))
+        self.assertGreater(similarity, 0.99)
 
     def test_unrelated_frames_have_lower_similarity(self):
         original = self.sample_frame()
@@ -80,12 +100,90 @@ class ReconstructionDescriptorTests(unittest.TestCase):
                          (2, 4.0))
         self.assertIsNone(segments[1].source_start)
 
+    def test_isolated_ambiguous_match_is_black_but_exact_match_survives(self):
+        segments = ReconstructionEngine.matches_to_segments([
+            VisualMatch(0.0, 100.0, .88),
+            VisualMatch(1.0, 500.0, .985),
+        ])
+        self.assertEqual([item.matched for item in segments], [False, True])
+
+    def test_accelerated_matches_preserve_source_time_span(self):
+        matches = [
+            VisualMatch(0.0, 100.0, .95),
+            VisualMatch(0.25, 100.5, .96),
+            VisualMatch(0.50, 101.0, .94),
+            VisualMatch(0.75, 101.5, .95),
+        ]
+        segments = ReconstructionEngine.matches_to_segments(
+            matches, interval_seconds=.25)
+        self.assertEqual(len(segments), 1)
+        self.assertAlmostEqual(segments[0].reference_end, 1.0)
+        self.assertAlmostEqual(segments[0].source_end, 102.0)
+
+    def test_speed_change_splits_piecewise_timing(self):
+        matches = [
+            VisualMatch(0.0, 10.0, .95),
+            VisualMatch(0.25, 10.25, .95),
+            VisualMatch(0.50, 10.50, .95),
+            VisualMatch(0.75, 12.50, .95),
+        ]
+        segments = ReconstructionEngine.matches_to_segments(
+            matches, interval_seconds=.25)
+        self.assertEqual(len(segments), 2)
+
+    def test_mirrored_matches_preserve_render_orientation(self):
+        matches = [
+            VisualMatch(0, 10, .95, True),
+            VisualMatch(1, 11, .96, True),
+            VisualMatch(2, 20, .97, False),
+        ]
+        segments = ReconstructionEngine.matches_to_segments(matches)
+        self.assertEqual([item.mirrored for item in segments], [True, False])
+        self.assertTrue(all(item.matched for item in segments))
+
     def test_fps_mapping_repeats_real_frames_without_interpolation(self):
         mapped = ReconstructionEngine.source_frames_for_output(
             source_start_frame=100, source_fps="24000/1001",
             output_frame_count=10, output_fps=30)
         self.assertEqual(mapped, [100, 101, 102, 102, 103, 104, 105, 106, 106, 107])
         self.assertTrue(all(isinstance(frame, int) for frame in mapped))
+
+    def test_hardware_export_has_software_fallback(self):
+        attempts = ReconstructionEngine.restoration_encoder_attempts("nvidia")
+        self.assertEqual(attempts[0][1], "h264_nvenc")
+        self.assertEqual(attempts[-1][1], "libx264")
+        self.assertEqual(attempts[-1][-2:], ["-threads", "4"])
+        self.assertEqual(
+            ReconstructionEngine.restoration_encoder_attempts("cpu")[0][1],
+            "libx264")
+
+    def test_restoration_rejects_insufficient_render_space_early(self):
+        with tempfile.TemporaryDirectory() as folder, patch(
+                "scenespy.reconstruction_engine.shutil.disk_usage",
+                return_value=SimpleNamespace(free=20 * 1024 ** 2)):
+            with self.assertRaisesRegex(
+                    RuntimeError, "Insufficient disk space for Restoration"):
+                ReconstructionEngine.ensure_render_space(
+                    Path(folder, "target.mp4"),
+                    Path(folder, "preview.mkv"))
+
+    def test_precision_pass_accepts_broad_visual_evidence_without_audio(self):
+        matches = [
+            VisualMatch(index, index * 10, .94 if index < 5 else .82)
+            for index in range(12)]
+        self.assertTrue(
+            ReconstructionEngine.precision_pass_supported(matches, []))
+
+    def test_precision_pass_rejects_an_isolated_visual_match(self):
+        matches = [VisualMatch(index, index, .72) for index in range(20)]
+        matches[8] = VisualMatch(8, 800, .99)
+        self.assertFalse(
+            ReconstructionEngine.precision_pass_supported(matches, []))
+
+    def test_precision_pass_accepts_strong_audio_evidence(self):
+        audio = [{"similarity": .91, "coverage": .88}]
+        self.assertTrue(
+            ReconstructionEngine.precision_pass_supported([], audio))
 
     def test_boundary_confirmation_rejects_single_noisy_frame(self):
         scores = [.2, .3, .91, .4, .82, .86, .88, .92]

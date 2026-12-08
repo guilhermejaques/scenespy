@@ -5,7 +5,6 @@ QtPy==2.4.3
 pillow==11.3.0
 numpy==1.26.4
 opencv-contrib-python==4.11.0.86
-opencv-python==4.11.0.86
 av==16.1.0
 scenedetect==0.6.7.1
 certifi==2026.1.4

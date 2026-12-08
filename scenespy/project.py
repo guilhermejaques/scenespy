@@ -39,6 +39,20 @@ class FaceEvent:
     original_crop_box: list[int] = field(default_factory=list)
     rejection_reason: str = ""
     auto_included: bool = True
+    identity_similarity: float | None = None
+    identity_query: str = ""
+    event_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+
+@dataclass
+class SearchResultEvent:
+    query_file: str
+    frame: int
+    confidence: float
+    enabled: bool = True
+    alternatives: list[dict] = field(default_factory=list)
+    original_frame: int = 0
+    rank: int = 1
     event_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
@@ -79,6 +93,9 @@ class MediaItem:
     reconstruction_action: str = "video"
     search_action: str = "image"
     search_inputs: dict[str, list[str]] = field(default_factory=dict)
+    search_results: list[SearchResultEvent] = field(default_factory=list)
+    show_enabled_search_results: bool = True
+    show_disabled_search_results: bool = True
     reconstruction_source_path: str = ""
     reconstruction_reference_path: str = ""
     reconstruction_preview_path: str = ""
@@ -191,6 +208,7 @@ class ScenespyProject:
         media_fields = {item.name for item in fields(MediaItem)}
         cut_fields = {item.name for item in fields(CutEvent)}
         face_fields = {item.name for item in fields(FaceEvent)}
+        search_fields = {item.name for item in fields(SearchResultEvent)}
         media = []
         for item in raw.get("media", []):
             item = dict(item)
@@ -215,6 +233,14 @@ class ScenespyProject:
             item["faces"] = [FaceEvent(**{
                 key: value for key, value in event.items()
                 if key in face_fields}) for event in item.get("faces", [])]
+            item["search_results"] = [SearchResultEvent(**{
+                key: value for key, value in event.items()
+                if key in search_fields})
+                for event in item.get("search_results", [])]
+            if item.get("mode") == "search" and item["search_results"]:
+                item["cuts"] = [
+                    cut for cut in item["cuts"]
+                    if cut.source != "image_search"]
             media.append(MediaItem(**{
                 key: value for key, value in item.items()
                 if key in media_fields}))

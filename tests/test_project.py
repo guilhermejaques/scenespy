@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 from PySide6.QtCore import Qt
 
-from scenespy.project import CutEvent, FaceEvent, MediaItem, ScenespyProject
+from scenespy.project import (CutEvent, FaceEvent, MediaItem, ScenespyProject,
+                              SearchResultEvent)
 from scenespy.shared import next_output_path
 from scenespy.qt_app import (ScenespyApp, configure_menu_bar,
                              exported_path_size, final_face_crop_box,
@@ -290,6 +291,11 @@ class ProjectModelTests(unittest.TestCase):
                 rejection_reason="Automatic quality filter",
                 auto_included=False,
             )],
+            search_results=[SearchResultEvent(
+                "query.png", 72, .97, alternatives=[
+                    {"frame": 71, "confidence": .95},
+                    {"frame": 72, "confidence": .97}],
+                original_frame=72, rank=1)],
             excluded_segments=[2],
             removed_segments=[3],
         )], queue_mode=True)
@@ -310,6 +316,10 @@ class ProjectModelTests(unittest.TestCase):
                          "Automatic quality filter")
         self.assertEqual(loaded.media[0].excluded_segments, [2])
         self.assertEqual(loaded.media[0].removed_segments, [3])
+        self.assertEqual(loaded.media[0].search_results[0].frame, 72)
+        self.assertEqual(
+            loaded.media[0].search_results[0].alternatives[1]["confidence"],
+            .97)
         self.assertTrue(loaded.media[0].analyzed)
         self.assertTrue(loaded.media[0].exported)
         self.assertEqual(loaded.media[0].mode, "interval")
@@ -317,6 +327,20 @@ class ProjectModelTests(unittest.TestCase):
         self.assertEqual(loaded.media[0].interval, 17)
         self.assertEqual(loaded.media[0].acceleration, "nvidia")
         self.assertTrue(loaded.queue_mode)
+
+    def test_search_project_drops_legacy_result_cuts(self):
+        media = MediaItem(
+            "video.mp4", 5, 24, 120, mode="search", analyzed=True,
+            cuts=[CutEvent(48, "image_search"), CutEvent(72, "manual")],
+            search_results=[SearchResultEvent(
+                "query.png", 48, .98, original_frame=48)])
+        with tempfile.TemporaryDirectory() as folder:
+            path = ScenespyProject(media=[media]).save(
+                Path(folder, "search.scenespy"))
+            loaded = ScenespyProject.load(path).media[0]
+        self.assertEqual([(cut.frame, cut.source) for cut in loaded.cuts],
+                         [(72, "manual")])
+        self.assertEqual(loaded.search_results[0].frame, 48)
 
 
 if __name__ == "__main__":

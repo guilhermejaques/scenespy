@@ -23,6 +23,9 @@ Set-Location $Root
 if (-not (Test-Path (Join-Path $Root "models\yolov8n-face.pt"))) {
     throw "Missing models\yolov8n-face.pt"
 }
+if (-not (Test-Path (Join-Path $Root "models\face_recognition_sface_2021dec.onnx"))) {
+    throw "Missing models\face_recognition_sface_2021dec.onnx"
+}
 
 if (Test-Path $ReleaseApp) {
     Remove-Item -LiteralPath $ReleaseApp -Recurse -Force
@@ -45,6 +48,9 @@ if (-not (Test-Path (Join-Path $ReleaseApp "Scenespy.exe"))) {
 }
 if (-not (Test-Path (Join-Path $ReleaseApp "_internal\models\yolov8n-face.pt"))) {
     throw "Build finished, but yolov8n-face.pt was not found in $ReleaseApp\_internal\models"
+}
+if (-not (Test-Path (Join-Path $ReleaseApp "_internal\models\face_recognition_sface_2021dec.onnx"))) {
+    throw "Build finished, but SFace model was not found in $ReleaseApp\_internal\models"
 }
 
 $PreviousQpaPlatform = $env:QT_QPA_PLATFORM

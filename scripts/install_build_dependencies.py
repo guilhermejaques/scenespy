@@ -17,6 +17,7 @@ def run(cmd):
 def verify_runtime_imports():
     code = (
         "import PySide6, PIL, numpy, cv2, av, scenedetect; "
+        "import scenespy.reconstruction_engine, scenespy.reconstruction_audio; "
         "print('base runtime imports ok')"
     )
     run([sys.executable, "-c", code])
