@@ -53,7 +53,18 @@ AI_PACK_PACKAGES = [
     "protobuf==4.25.8",
     "jax==0.7.1",
     "jaxlib==0.7.1",
+    "transformers==4.57.3",
+    "huggingface-hub==0.36.0",
+    "tokenizers==0.22.2",
+    "safetensors==0.8.0",
+    "click==8.2.1",
 ]
+SEMANTIC_MODEL_ID = "wkcn/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M"
+POSE_SEMANTIC_MODEL_URL = (
+    "https://github.com/ultralytics/assets/releases/download/"
+    "v8.4.0/yolo11n-pose.pt")
+POSE_SEMANTIC_MODEL_SHA256 = (
+    "869e83fcdffdc7371fa4e34cd8e51c838cc729571d1635e5141e3075e9319dc0")
 
 
 def configure_ai_installer_resources():
@@ -285,8 +296,32 @@ def mediapipe_supported():
 
 def ai_pack_packages():
     if not mediapipe_supported():
-        return ["ultralytics==8.4.9"]
+        return [
+            "ultralytics==8.4.9",
+            "transformers==4.57.3",
+            "huggingface-hub==0.36.0",
+            "tokenizers==0.22.2",
+            "safetensors==0.8.0",
+            "click==8.2.1",
+        ]
     return AI_PACK_PACKAGES
+
+
+def ensure_semantic_model(py, pack_dir):
+    """Install the semantic model ahead of time; analysis stays offline."""
+    target = pack_dir / "models" / "tinyclip-8m16"
+    if ((target / "config.json").is_file() and
+            (any(target.glob("model*.safetensors")) or
+             any(target.glob("pytorch_model*.bin")))):
+        print(f"Semantic scene model is already installed: {target}")
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    code = (
+        "from huggingface_hub import snapshot_download; import sys; "
+        f"snapshot_download({SEMANTIC_MODEL_ID!r}, local_dir=sys.argv[1])"
+    )
+    print("Installing semantic scene model.")
+    run([py, "-c", code, target])
 
 
 def write_installed_torch_constraints(py, target):
@@ -383,7 +418,7 @@ def ensure_ai_pack(torch_mode):
         pack_dir.parent.mkdir(parents=True, exist_ok=True)
         venv.EnvBuilder(with_pip=True, clear=True, symlinks=True).create(pack_dir)
 
-    print("Installing AI packages for Detect faces.")
+    print("Installing AI packages for face analysis and semantic scene search.")
     run([py, "-m", "pip", "install", "--upgrade", "pip"])
     if installed_torch_matches(py, torch_mode):
         torch_version, _ = torch_versions()
@@ -409,7 +444,10 @@ def ensure_ai_pack(torch_mode):
         write_installed_torch_constraints(py, constraints)
         run([py, "-m", "pip", "install", "--no-cache-dir", "-c", constraints, *ai_pack_packages()])
 
-    imports = "import torch, torchvision, ultralytics; "
+    ensure_semantic_model(py, pack_dir)
+    ensure_pose_semantic_model(pack_dir)
+
+    imports = "import torch, torchvision, ultralytics, transformers; "
     if mediapipe_supported():
         imports += "import mediapipe; "
     else:
@@ -456,6 +494,25 @@ def verify_sha256(path, expected):
             f"SHA-256 verification failed for {Path(path).name}: "
             f"expected {expected}, got {actual}."
         )
+
+
+def ensure_pose_semantic_model(pack_dir):
+    target = pack_dir / "models" / "yolo11n-pose.pt"
+    if target.is_file():
+        try:
+            verify_sha256(target, POSE_SEMANTIC_MODEL_SHA256)
+            print(f"Multiperson composition model is already installed: {target}")
+            return
+        except RuntimeError:
+            target.unlink()
+    temporary = target.with_suffix(".download")
+    try:
+        download_file(POSE_SEMANTIC_MODEL_URL, temporary)
+        verify_sha256(temporary, POSE_SEMANTIC_MODEL_SHA256)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def install_ffmpeg_windows():
@@ -608,7 +665,7 @@ def parse_args():
         help="Choose PyTorch CPU, CUDA, or auto-detect.",
     )
     parser.add_argument("--skip-ffmpeg", action="store_true", help="Do not install FFmpeg/FFprobe.")
-    parser.add_argument("--skip-ai", action="store_true", help="Do not install Detect faces AI packages.")
+    parser.add_argument("--skip-ai", action="store_true", help="Do not install optional face/semantic AI packages.")
     return parser.parse_args()
 
 

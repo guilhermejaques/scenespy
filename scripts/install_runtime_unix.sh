@@ -109,7 +109,7 @@ select_runtime_python() {
 }
 
 echo "Scenespy runtime installer"
-echo "This installs FFmpeg/FFprobe and Detect faces AI packages."
+echo "This installs FFmpeg/FFprobe and optional face/semantic AI packages."
 echo
 
 # FFmpeg setup does not require the large private Python/AI runtime.  Keeping

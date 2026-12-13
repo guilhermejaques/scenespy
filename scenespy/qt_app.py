@@ -2330,10 +2330,11 @@ class FaceChip(QGraphicsRectItem):
 class SearchResultChip(FaceChip):
     """Point-result indicator styled consistently with face thumbnails."""
 
-    def __init__(self, event, start_x, color, thumbnail=None):
+    def __init__(self, event, start_x, color, thumbnail=None, timeline=None):
         # FaceChip only needs crop_file while choosing a fallback thumbnail.
         # Search always supplies the decoded full-frame thumbnail below.
         self.event = event
+        self.timeline = timeline
         QGraphicsRectItem.__init__(
             self, start_x, 100, TIMELINE_INDICATOR_WIDTH,
             TIMELINE_INDICATOR_HEIGHT)
@@ -2346,9 +2347,78 @@ class SearchResultChip(FaceChip):
         self.setAcceptHoverEvents(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         state = "Included" if event.enabled else "Hidden"
-        self.setToolTip(
-            f"Image match · {state} · {event.confidence:.1%} confidence")
+        result_type = ("Similar scene" if getattr(event, "end_frame", None)
+                       else "Image match")
+        if (timeline is not None and timeline.media is not None and
+                getattr(event, "end_frame", None) and
+                event.end_frame > event.frame):
+            start_seconds = timeline.media.seconds_for_frame(event.frame)
+            end_seconds = timeline.media.seconds_for_frame(event.end_frame)
+            duration = max(0.0, end_seconds - start_seconds)
+            self.setToolTip(
+                f"{result_type} {event.rank} · {state}\n"
+                f"{timeline.display_timecode(start_seconds, timeline.media.duration)} – "
+                f"{timeline.display_timecode(end_seconds, timeline.media.duration)}\n"
+                f"Duration: {timeline.display_timecode(duration, timeline.media.duration)}")
+        else:
+            self.setToolTip(
+                f"{result_type} · {state} · {event.confidence:.1%} confidence")
         self.setZValue(12)
+
+    def paint(self, painter, option, widget=None):
+        """Use the standard point/video treatment, never a face fallback."""
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setOpacity(1.0 if self.event.enabled else .38)
+        selected = self.isSelected()
+        active = selected or self.hovered or self.playhead_active
+        painter.setPen(QPen(
+            QColor("#ffffff") if selected else
+            self.base_color.lighter(135 if active else 112), 1))
+        painter.setBrush(self.base_color.lighter(112) if active else
+                         self.base_color.darker(128))
+        painter.drawRoundedRect(self.rect(), 4, 4)
+        inner = self.rect().adjusted(2, 2, -2, -2)
+        if not self.thumbnail.isNull():
+            clip = QPainterPath()
+            clip.addRoundedRect(inner, 3, 3)
+            painter.save()
+            painter.setClipPath(clip)
+            painter.drawPixmap(inner.toRect(), self.thumbnail)
+            painter.restore()
+            if active:
+                painter.fillRect(inner, QColor(255, 255, 255, 24))
+        video_result = bool(getattr(self.event, "end_frame", None))
+        if video_result and (self.thumbnail.isNull() or self.hovered):
+            painter.save()
+            painter.setOpacity(1.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#ffffff"))
+            painter.drawPolygon(QPolygonF(
+                INDICATOR_PLAY_POINTS).translated(self.rect().center()))
+            painter.restore()
+
+    def mousePressEvent(self, event):
+        video_result = bool(
+            getattr(self.event, "end_frame", None) and
+            self.event.end_frame > self.event.frame)
+        if (event.button() == Qt.MouseButton.LeftButton and video_result and
+                self.timeline is not None and self.timeline.media is not None):
+            # Match Scene Detection's clip indicator: select the result, show
+            # its exact duration, then preview only this half-open range.
+            self.timeline.scene().clearSelection()
+            self.setSelected(True)
+            self.timeline.show_clip_duration(
+                self.event.frame, self.event.end_frame, self.event.rank)
+            start_seconds = self.timeline.media.seconds_for_frame(
+                self.event.frame)
+            end_seconds = self.timeline.media.seconds_for_frame(
+                self.event.end_frame)
+            self.timeline.segmentPreviewRequested.emit(
+                start_seconds, end_seconds)
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
 
 class SceneSegmentItem(QGraphicsRectItem):
@@ -3676,15 +3746,21 @@ class TimelineView(QGraphicsView):
                 key=lambda event: event.frame)
             colors = self._face_colors(search_events)
             frames = [event.frame for event in search_events]
+            thumbnail_ends = {
+                event.frame: (
+                    event.end_frame if getattr(event, "end_frame", None) and
+                    event.end_frame > event.frame else event.frame + 1)
+                for event in search_events
+            }
             thumbnails = self._clip_thumbnails(
-                frames, {frame: frame + 1 for frame in frames})
+                frames, thumbnail_ends)
             for event, color in zip(search_events, colors):
                 start_x = self.x_for_frame(event.frame)
                 lane, right = place_timeline_indicator_lane(
                     start_x, lane_right_edges)
                 chip = SearchResultChip(
                     event, start_x, color,
-                    thumbnails.get(event.frame))
+                    thumbnails.get(event.frame), self)
                 chip.setY(search_y - 100 + lane * FACE_INDICATOR_LANE_STEP)
                 self.scene().addItem(chip)
                 self._indicator_items.append((start_x, right, chip))
@@ -10555,6 +10631,55 @@ class ScenespyApp(QMainWindow):
                 task.pipeline_status.emit({
                     "stage": "scene_match",
                     "current": int(payload.get("current", 0))})
+            elif stage == "scene_pose":
+                current = max(0, int(payload.get("current", 0)))
+                total = max(1, int(payload.get("total", 1)))
+                ratio = .55 + .35 * min(1.0, current / total)
+                label = "Learning human composition"
+                task.pipeline_status.emit({
+                    "stage": "scene_pose", "current": current,
+                    "total": total})
+            elif stage == "scene_semantic":
+                current = max(0, int(payload.get("current", 0)))
+                total = max(1, int(payload.get("total", 1)))
+                ratio = .90 + .02 * min(1.0, current / total)
+                label = "Validating scene candidates"
+                task.pipeline_status.emit({
+                    "stage": "scene_semantic", "current": current,
+                    "total": total})
+            elif stage == "scene_semantic_index":
+                current = max(0, int(payload.get("current", 0)))
+                total = max(1, int(payload.get("total", 1)))
+                ratio = .55 + .34 * min(1.0, current / total)
+                label = "Building semantic scene index"
+                task.pipeline_status.emit({
+                    "stage": "scene_semantic_index", "current": current,
+                    "total": total})
+            elif stage == "scene_semantic_cached":
+                ratio = .89
+                label = "Semantic scene index loaded"
+                task.pipeline_status.emit({
+                    "stage": "scene_semantic_cached",
+                    "frames": int(payload.get("frames", 0))})
+            elif stage == "scene_semantic_fallback":
+                ratio = .90
+                label = "Semantic model unavailable - using visual analysis"
+                task.pipeline_status.emit({
+                    "stage": "scene_semantic_fallback",
+                    "error": str(payload.get("error") or "")})
+            elif stage == "scene_relation":
+                ratio = .93
+                label = "Validating scene composition"
+                task.pipeline_status.emit({
+                    "stage": "scene_relation",
+                    "current": int(payload.get("current", 0)),
+                    "total": int(payload.get("total", 0))})
+            elif stage == "scene_relation_fallback":
+                ratio = .93
+                label = "Composition model unavailable - continuing"
+                task.pipeline_status.emit({
+                    "stage": "scene_relation_fallback",
+                    "error": str(payload.get("error") or "")})
             elif stage == "refine":
                 total = max(1, int(payload.get("total_edges", 1)))
                 current = min(total, int(payload.get("edges", 0)))
@@ -10609,20 +10734,6 @@ class ScenespyApp(QMainWindow):
             # analysis throughput.
             preview_adapter = PreviewAdapter(task)
             last_preview_at = [0.0]
-            search_preview_cap = [None]
-            if search_mode:
-                try:
-                    search_preview_cap[0] = cv2.VideoCapture(source)
-                except Exception:
-                    search_preview_cap[0] = None
-
-                def release_search_preview():
-                    cap = search_preview_cap[0]
-                    search_preview_cap[0] = None
-                    if cap is not None:
-                        cap.release()
-
-                task.register_cleanup(release_search_preview)
 
             def publish_decoded_frame(frame, _stage, _seconds):
                 now = time.monotonic()
@@ -10633,22 +10744,11 @@ class ScenespyApp(QMainWindow):
                 if not search_mode:
                     task.preview.emit(frame.copy(), float(_seconds))
                     return
-                image = None
-                cap = search_preview_cap[0]
-                if cap is not None and cap.isOpened():
-                    try:
-                        cap.set(cv2.CAP_PROP_POS_MSEC,
-                                max(0.0, float(_seconds)) * 1000)
-                        ok, decoded = cap.read()
-                        if ok and decoded is not None:
-                            image = resize_for_preview(Image.fromarray(
-                                cv2.cvtColor(decoded, cv2.COLOR_BGR2RGB)))
-                    except Exception:
-                        image = None
-                if image is None:
-                    image = preview_frame_with_ffmpeg(
-                        source, _seconds,
-                        stop_cb=task.isInterruptionRequested)
+                # Reuse the frame already decoded by the analysis pipeline.
+                # Opening and seeking a second decoder here can deadlock some
+                # Windows codec backends and doubles source I/O.
+                image = resize_for_preview(Image.fromarray(
+                    cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
                 if image is not None and preview_adapter.enabled:
                     task.preview.emit(image, float(_seconds))
 
@@ -10657,7 +10757,8 @@ class ScenespyApp(QMainWindow):
                 stop_cb=task.isInterruptionRequested,
                 progress_cb=lambda payload: progress(task, payload),
                 preview_cb=publish_decoded_frame,
-                preview_size=((640, 360) if not search_mode else None))
+                preview_size=(640, 360),
+                acceleration=media.acceleration)
             if action == "image":
                 task.progress.emit(.02, "Indexing source for image search")
                 engine.build_index()

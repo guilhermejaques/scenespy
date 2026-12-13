@@ -88,7 +88,7 @@ function Find-CompatiblePython {
 }
 
 Write-Host "Scenespy runtime installer"
-Write-Host "This installs FFmpeg/FFprobe and Detect faces AI packages in your user profile."
+Write-Host "This installs FFmpeg/FFprobe and optional face/semantic AI packages in your user profile."
 Write-Host "Install target: $AppData"
 Write-Host ""
 

@@ -1,4 +1,4 @@
-# AI dependencies for running Detect faces from source.
+# Optional AI dependencies for face analysis and semantic scene search.
 # In packaged releases, install_runtime.py installs torch/torchvision from the
 # official PyTorch CPU or CUDA index and installs the remaining packages from
 # its pinned package list.
@@ -9,3 +9,9 @@ mediapipe==0.10.21
 protobuf==4.25.8
 jax==0.7.1
 jaxlib==0.7.1
+transformers==4.57.3
+huggingface-hub==0.36.0
+tokenizers==0.22.2
+safetensors==0.8.0
+# SceneDetect's CLI currently requires Click below 8.3.
+click==8.2.1

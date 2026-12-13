@@ -22,6 +22,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from . import shared as runtime_shared
+from .semantic_engine import (SEMANTIC_MODEL_VERSION, PoseSemanticEncoder,
+                              SemanticEncoder, pose_semantic_model_available,
+                              semantic_model_available)
 from .shared import (CREATE_NO_WINDOW, external_process_env, ffmpeg_path,
                      ffprobe_path,
                      register_child_process, run_hidden_cancelable,
@@ -85,12 +89,30 @@ def _parse_rate(value):
         return 0.0
 
 
+IMAGE_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
+
+
+def _read_image(path):
+    """Read image paths reliably on Windows, including Unicode names."""
+    filename = os.fspath(path)
+    try:
+        encoded = np.fromfile(filename, dtype=np.uint8)
+        if encoded.size:
+            image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+            if image is not None:
+                return image
+    except (OSError, ValueError):
+        pass
+    return cv2.imread(filename, cv2.IMREAD_COLOR)
+
+
 def probe_video_timing(path):
     command = [
         ffprobe_path(),
         "-v", "error",
         "-show_entries", (
-            "stream=codec_type,avg_frame_rate,r_frame_rate,nb_frames,width,height:"
+            "stream=codec_type,avg_frame_rate,r_frame_rate,nb_frames,width,height,duration:"
             "format=duration"),
         "-of", "json", str(path),
     ]
@@ -107,7 +129,12 @@ def probe_video_timing(path):
                    if item.get("codec_type") == "video"), {})
     fps = (_parse_rate(stream.get("avg_frame_rate")) or
            _parse_rate(stream.get("r_frame_rate")))
-    duration = float((payload.get("format") or {}).get("duration") or 0.0)
+    duration_value = ((payload.get("format") or {}).get("duration") or
+                      stream.get("duration") or 0.0)
+    try:
+        duration = float(duration_value)
+    except (TypeError, ValueError):
+        duration = 0.0
     try:
         total_frames = int(stream.get("nb_frames") or 0)
     except (TypeError, ValueError):
@@ -206,6 +233,74 @@ def descriptor_similarity(left, right):
     aligned = np.einsum("vd,vd->v", left[:3], right[:3])
     protected = .30 * aligned[0] + .25 * aligned[1] + .45 * aligned[2]
     return float(max(cross, aligned[0], protected))
+
+
+def _pose_descriptor(frame, pose_model):
+    """Return visible body landmarks or None when no reliable pose exists."""
+    if frame is None or not getattr(frame, "size", 0) or pose_model is None:
+        return None
+    try:
+        result = pose_model.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    except Exception:
+        return None
+    if not result.pose_landmarks:
+        return None
+    landmarks = np.asarray([
+        (item.x, item.y, item.visibility)
+        for item in result.pose_landmarks.landmark], dtype=np.float32)
+    # Face details are irrelevant to body configuration and destabilize the
+    # metric under identity/expression changes. Keep shoulders through feet.
+    body = landmarks[11:33]
+    return body if np.sum(body[:, 2] >= .35) >= 5 else None
+
+
+def _pose_similarity(left, right):
+    """Compare body geometry invariant to position, scale and camera roll."""
+    if left is None or right is None:
+        return 0.0
+    left = np.asarray(left, dtype=np.float32)
+    right = np.asarray(right, dtype=np.float32)
+    visible = (left[:, 2] >= .35) & (right[:, 2] >= .35)
+    # Body array starts at landmark 11; positions 14..21 are knees, ankles,
+    # heels and feet.  Without shared lower-body evidence, a torso-only match
+    # cannot support a whole-body pose query.
+    lower_body = visible[14:22]
+    if np.sum(visible) < 8 or np.sum(lower_body) < 2:
+        return 0.0
+    weights = np.minimum(left[visible, 2], right[visible, 2])
+    best = 0.0
+    for mirrored in (False, True):
+        first = left[visible, :2].copy()
+        second = right[visible, :2].copy()
+        if mirrored:
+            first[:, 0] = 1.0 - first[:, 0]
+        first -= np.average(first, axis=0, weights=weights)
+        second -= np.average(second, axis=0, weights=weights)
+        first_scale = np.sqrt(np.average(
+            np.sum(first * first, axis=1), weights=weights))
+        second_scale = np.sqrt(np.average(
+            np.sum(second * second, axis=1), weights=weights))
+        if first_scale <= 1e-6 or second_scale <= 1e-6:
+            continue
+        first /= first_scale
+        second /= second_scale
+        # Weighted orthogonal Procrustes alignment removes camera roll while
+        # preserving the articulated geometry.  Reflection is evaluated
+        # explicitly above so the fitted transform remains a proper rotation.
+        covariance = first.T @ (second * weights[:, None])
+        try:
+            u, _singular, vt = np.linalg.svd(covariance)
+        except np.linalg.LinAlgError:
+            continue
+        rotation = u @ vt
+        if np.linalg.det(rotation) < 0:
+            u[:, -1] *= -1
+            rotation = u @ vt
+        first = first @ rotation
+        error = np.sqrt(np.average(
+            np.sum((first - second) ** 2, axis=1), weights=weights))
+        best = max(best, float(np.exp(-2.5 * error)))
+    return best
 
 
 def _pairwise_descriptor_scores(reference, source):
@@ -360,10 +455,46 @@ def _source_identity(path):
     return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+def _percentile_ranks(values):
+    """Return stable empirical ranks in (0, 1] for a one-dimensional row."""
+    values = np.asarray(values)
+    order = np.argsort(values, kind="stable")
+    ranks = np.empty(len(values), dtype=np.float32)
+    ranks[order] = (
+        np.arange(1, len(values) + 1, dtype=np.float32) /
+        max(1, len(values)))
+    return ranks
+
+
+def _semantic_reference_consensus(group_scores):
+    """Calibrate independent reference support against the source video.
+
+    Multiple inputs represent repeated observations of one requested concept.
+    A source moment therefore needs support from a majority of those inputs;
+    the strongest reference alone may not manufacture a result.
+    """
+    group_scores = np.asarray(group_scores, dtype=np.float32)
+    if group_scores.ndim != 2 or not group_scores.size:
+        return (np.empty_like(group_scores, dtype=bool),
+                np.empty(0, dtype=np.int16), 1)
+    support = np.zeros_like(group_scores, dtype=bool)
+    for index, row in enumerate(group_scores):
+        ranks = _percentile_ranks(row)
+        median = float(np.median(row))
+        mad = float(np.median(np.abs(row - median)))
+        robust_sigma = max(1.4826 * mad, 1e-4)
+        robust_z = (row - median) / robust_sigma
+        support[index] = (ranks >= .94) & (robust_z >= .75)
+    reference_count = len(group_scores)
+    required = (1 if reference_count == 1 else
+                max(2, int(np.ceil(reference_count * .60))))
+    return support, np.sum(support, axis=0).astype(np.int16), required
+
+
 class ReconstructionEngine:
     def __init__(self, source, sample_interval=1.0, cache_dir=None,
                  stop_cb=None, progress_cb=None, preview_cb=None,
-                 preview_size=None):
+                 preview_size=None, acceleration="cpu"):
         self.source = str(Path(source).resolve())
         self.sample_interval = max(0.1, float(sample_interval))
         self.cache_dir = Path(cache_dir).resolve() if cache_dir else None
@@ -371,6 +502,7 @@ class ReconstructionEngine:
         self.progress_cb = progress_cb
         self.preview_cb = preview_cb
         self.preview_size = tuple(preview_size or (SAMPLE_WIDTH, SAMPLE_HEIGHT))
+        self.acceleration = str(acceleration or "cpu")
         self.source_times = np.empty(0, dtype=np.float64)
         self.source_descriptors = np.empty((0, 0), dtype=np.float32)
 
@@ -381,6 +513,182 @@ class ReconstructionEngine:
         cadence = f"{self.sample_interval:.6f}".rstrip("0").rstrip(".")
         cadence = cadence.replace(".", "p")
         return self.cache_dir / f"reconstruction-{key}-{cadence}s.npz"
+
+    def _pose_cache_path(self):
+        if not self.cache_dir:
+            return None
+        key = _source_identity(self.source)
+        cadence = f"{self.sample_interval:.6f}".rstrip("0").rstrip(".")
+        cadence = cadence.replace(".", "p")
+        return self.cache_dir / f"pose-{key}-{cadence}s-v2-640x360.npz"
+
+    def _semantic_cache_path(self):
+        if not self.cache_dir:
+            return None
+        key = _source_identity(self.source)
+        cadence = f"{self.sample_interval:.6f}".rstrip("0").rstrip(".")
+        cadence = cadence.replace(".", "p")
+        return self.cache_dir / (
+            f"semantic-{key}-{cadence}s-{SEMANTIC_MODEL_VERSION}.npz")
+
+    def _source_semantic_embeddings(self, encoder):
+        """Load/build a compact semantic index aligned with source_times."""
+        cache = self._semantic_cache_path()
+        if cache and cache.is_file():
+            try:
+                data = np.load(cache, allow_pickle=False)
+                values = data["embeddings"].astype(np.float32)
+                if len(values) == len(self.source_times):
+                    if self.progress_cb:
+                        self.progress_cb({
+                            "stage": "scene_semantic_cached",
+                            "current": len(values), "total": len(values),
+                        })
+                    return values
+            except Exception:
+                pass
+        frames = []
+        chunks = []
+        processed = 0
+        for _seconds, frame in _sample_frames(
+                self.source, self.sample_interval, self.stop_cb, 320, 180):
+            frames.append(frame.copy())
+            if len(frames) >= encoder.batch_size:
+                encoded = encoder.encode(frames, stop_cb=self.stop_cb)
+                if not len(encoded):
+                    return np.empty((0, 0), dtype=np.float32)
+                chunks.append(encoded)
+                processed += len(encoded)
+                frames.clear()
+                if self.progress_cb:
+                    self.progress_cb({
+                        "stage": "scene_semantic_index",
+                        "current": processed,
+                        "total": len(self.source_times),
+                    })
+            if self.stop_cb and self.stop_cb():
+                return np.empty((0, 0), dtype=np.float32)
+        if frames:
+            encoded = encoder.encode(frames, stop_cb=self.stop_cb)
+            if len(encoded):
+                chunks.append(encoded)
+                processed += len(encoded)
+        values = (np.concatenate(chunks).astype(np.float32, copy=False)
+                  if chunks else np.empty((0, 0), dtype=np.float32))
+        if self.progress_cb:
+            self.progress_cb({
+                "stage": "scene_semantic_index", "current": processed,
+                "total": len(self.source_times),
+            })
+        if len(values) != len(self.source_times):
+            return np.empty((0, 0), dtype=np.float32)
+        if cache:
+            temporary = cache.with_suffix(".tmp.npz")
+            try:
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(
+                    temporary, embeddings=values.astype(np.float16),
+                    version=SEMANTIC_MODEL_VERSION)
+                os.replace(temporary, cache)
+            except OSError:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return values
+
+    def _scene_context_bounds(self, center, start, end, timing):
+        """Clamp temporal handles to the visual shot containing ``center``."""
+        runtime = runtime_shared._ensure_scenedetect()
+        if runtime is None or (self.stop_cb and self.stop_cb()):
+            return start, end
+        open_video, SceneManager, ContentDetector, StatsManager, components = (
+            runtime)
+        scan_start = max(0.0, float(start) - 1.0)
+        scan_end = min(float(timing.duration), float(end) + 1.0)
+        if scan_end - scan_start <= 1.0 / max(float(timing.fps), 1e-6):
+            return start, end
+        try:
+            video = open_video(self.source)
+            fps = float(video.frame_rate or timing.fps)
+            video.seek(scan_start)
+            manager = SceneManager(StatsManager())
+            manager.auto_downscale = False
+            manager.downscale = 2
+            manager.add_detector(ContentDetector(
+                threshold=27.0,
+                min_scene_len=max(1, int(round(2.0 * fps))),
+                luma_only=False,
+                weights=components(
+                    delta_hue=.85, delta_sat=.85, delta_lum=1.0,
+                    delta_edges=1.15)))
+            manager.detect_scenes(
+                video, end_time=video.base_timecode + scan_end,
+                show_progress=False)
+            cuts = sorted(
+                float(cut.get_seconds())
+                for cut in manager.get_cut_list(show_warning=False))
+            left = max(
+                (cut for cut in cuts if cut <= center),
+                default=float(start))
+            right = min(
+                (cut for cut in cuts if cut > center),
+                default=float(end))
+            bounded_start = max(float(start), left)
+            bounded_end = min(float(end), right)
+            if bounded_end > bounded_start:
+                return bounded_start, bounded_end
+        except Exception:
+            # Context padding is optional; codec/backend failures must not
+            # invalidate an otherwise verified semantic result.
+            pass
+        return start, end
+
+    def _source_poses(self, pose_model):
+        """Load/build a compact pose index aligned with source_times."""
+        cache = self._pose_cache_path()
+        if cache and cache.is_file():
+            try:
+                data = np.load(cache, allow_pickle=False)
+                values = data["poses"].astype(np.float32)
+                if len(values) == len(self.source_times):
+                    return [
+                        None if np.isnan(item).all() else item
+                        for item in values]
+            except Exception:
+                pass
+        poses = []
+        for frame_index, (_seconds, frame) in enumerate(_sample_frames(
+                self.source, self.sample_interval, self.stop_cb,
+                640, 360), 1):
+            poses.append(_pose_descriptor(frame, pose_model))
+            if self.progress_cb and frame_index % 24 == 0:
+                self.progress_cb({
+                    "stage": "scene_pose", "current": frame_index,
+                    "total": len(self.source_times),
+                })
+            if self.stop_cb and self.stop_cb():
+                return []
+        # FFmpeg cadence should match the visual index. Keep alignment strict
+        # rather than silently comparing different timestamps.
+        if len(poses) != len(self.source_times):
+            return poses
+        if cache:
+            packed = np.stack([
+                (pose if pose is not None else
+                 np.full((22, 3), np.nan, dtype=np.float32))
+                for pose in poses]).astype(np.float32)
+            temporary = cache.with_suffix(".tmp.npz")
+            try:
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(temporary, poses=packed)
+                os.replace(temporary, cache)
+            except OSError:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return poses
 
     def build_index(self, force=False):
         cache = self._cache_path()
@@ -514,7 +822,7 @@ class ReconstructionEngine:
     def find_image(self, image, confidence=0.94):
         """Find an image, stopping refinement when confidence is decisive."""
         if isinstance(image, (str, os.PathLike)):
-            frame = cv2.imread(os.fspath(image), cv2.IMREAD_COLOR)
+            frame = _read_image(image)
             if frame is None:
                 raise ValueError("The search image could not be read")
         else:
@@ -527,7 +835,8 @@ class ReconstructionEngine:
         if not len(self.source_times):
             best = None
             for seconds, source_frame in _sample_frames(
-                    self.source, None, self.stop_cb):
+                    self.source, None, self.stop_cb,
+                    *self.preview_size):
                 if self.preview_cb:
                     self.preview_cb(source_frame, "source", seconds)
                 # The full-frame view is a cheap first gate. Multi-region DCT
@@ -578,7 +887,7 @@ class ReconstructionEngine:
         """Search several images while sharing the source index/full scan."""
         queries = []
         for image in images:
-            frame = cv2.imread(os.fspath(image), cv2.IMREAD_COLOR)
+            frame = _read_image(image)
             if frame is None:
                 raise ValueError(f"The search image could not be read: {image}")
             descriptor = frame_descriptor(frame)
@@ -627,7 +936,8 @@ class ReconstructionEngine:
             frame_count = 0
             gate = min(.78, float(confidence) - .12)
             for seconds, source_frame in _sample_frames(
-                    self.source, None, self.stop_cb):
+                    self.source, None, self.stop_cb,
+                    *self.preview_size):
                 if self.preview_cb:
                     self.preview_cb(source_frame, "source", seconds)
                 gray = cv2.cvtColor(source_frame, cv2.COLOR_BGR2GRAY)
@@ -717,20 +1027,89 @@ class ReconstructionEngine:
         frames.
         """
         self._ensure_index()
+
+        def semantic_frame(frame):
+            """Bound semantic input size without changing its geometry."""
+            height, width = frame.shape[:2]
+            scale = min(320.0 / max(1, width), 320.0 / max(1, height))
+            return cv2.resize(
+                frame,
+                (max(1, round(width * scale)),
+                 max(1, round(height * scale))),
+                interpolation=(cv2.INTER_AREA if scale < 1.0
+                               else cv2.INTER_LINEAR))
+
         groups = []
+        pose_model = None
+        # The AI path ends with a stronger multiperson composition encoder.
+        # Running the legacy single-person SVD pipeline as well is redundant
+        # and becomes combinatorially expensive for reference videos.
+        use_legacy_pose = not (
+            semantic_model_available() and pose_semantic_model_available())
+        mp = (runtime_shared._ensure_mediapipe()
+              if use_legacy_pose else None)
+        if mp is not None:
+            try:
+                pose_model = mp.solutions.pose.Pose(
+                    static_image_mode=True, model_complexity=1,
+                    enable_segmentation=False,
+                    min_detection_confidence=.35)
+            except Exception:
+                pose_model = None
         for reference_index, reference in enumerate(references, 1):
             path = os.fspath(reference)
-            image = cv2.imread(path, cv2.IMREAD_COLOR)
+            image = _read_image(path)
             descriptors = []
+            poses = []
+            neural_frames = []
             if image is not None:
-                descriptors.append(frame_descriptor(image))
+                # Still references are cheap to normalize in all cardinal
+                # orientations. This handles phone metadata, screenshots and
+                # deliberately rotated edits without multiplying the source
+                # video scan. Duplicate descriptors are harmless evidence
+                # within the same reference group, never extra consensus.
+                orientations = [
+                    image,
+                    cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE),
+                    cv2.rotate(image, cv2.ROTATE_180),
+                    cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE),
+                ]
+                for orientation_index, oriented in enumerate(orientations):
+                    descriptors.append(frame_descriptor(oriented))
+                    pose = _pose_descriptor(oriented, pose_model)
+                    if pose is not None:
+                        poses.append(pose)
+                    # CLIP learned natural upright imagery. Cardinal rotations
+                    # remain useful to the numerical matcher, but feeding
+                    # them as semantic positives dilutes the user's concept
+                    # and can promote unrelated compositions.
+                    if orientation_index == 0:
+                        neural_frames.append(semantic_frame(oriented))
             else:
+                if Path(path).suffix.lower() in IMAGE_EXTENSIONS:
+                    raise ValueError(
+                        "The reference image could not be decoded: " + path)
+                reference_timing = probe_video_timing(path)
+                semantic_targets = np.linspace(
+                    0.0, max(0.0, reference_timing.duration - 1e-3), 48)
+                semantic_target_index = 0
                 for seconds, frame in _sample_frames(
                         path, 1.0, self.stop_cb,
                         *self.preview_size):
                     if self.preview_cb:
                         self.preview_cb(frame, "target", seconds)
                     descriptors.append(frame_descriptor(frame))
+                    pose = _pose_descriptor(frame, pose_model)
+                    if pose is not None:
+                        poses.append(pose)
+                    if (semantic_target_index < len(semantic_targets) and
+                            seconds + .5 >=
+                            semantic_targets[semantic_target_index]):
+                        neural_frames.append(semantic_frame(frame))
+                        while (semantic_target_index < len(semantic_targets) and
+                               seconds + .5 >=
+                               semantic_targets[semantic_target_index]):
+                            semantic_target_index += 1
                     if self.stop_cb and self.stop_cb():
                         return []
             if not descriptors:
@@ -743,9 +1122,22 @@ class ReconstructionEngine:
                 indexes = np.linspace(
                     0, len(descriptors) - 1, 240).round().astype(int)
                 descriptors = [descriptors[index] for index in indexes]
+                pose_limit = (24 if image is None and use_legacy_pose else 240)
+                if len(poses) > pose_limit:
+                    pose_indexes = np.linspace(
+                        0, len(poses) - 1, pose_limit).round().astype(int)
+                    poses = [poses[index] for index in pose_indexes]
+            if len(neural_frames) > 48:
+                neural_indexes = np.linspace(
+                    0, len(neural_frames) - 1, 48).round().astype(int)
+                neural_frames = [
+                    neural_frames[index] for index in neural_indexes]
             groups.append({
                 "path": path,
+                "is_video": image is None,
                 "descriptors": np.stack(descriptors).astype(np.float32),
+                "poses": poses,
+                "neural_frames": neural_frames,
             })
             if self.progress_cb:
                 self.progress_cb({
@@ -791,6 +1183,246 @@ class ReconstructionEngine:
         consensus_bonus = np.minimum(.06, np.maximum(
             0, agreement - 1) * .025)
         scores = np.minimum(1.0, best + consensus_bonus)
+        structural_scores = scores.copy()
+        semantic_group_scores = None
+        semantic_percentile = None
+        semantic_reference_support = None
+        semantic_support_count = None
+        semantic_required_support = 1
+        semantic_relation_candidates = None
+        pose_groups = [group for group in groups if group["poses"]]
+        pose_matrix = None
+        pose_consensus = None
+        pose_percentile = None
+        if len(pose_groups) >= 2 and pose_model is not None:
+            source_poses = self._source_poses(pose_model)
+            pose_rows = [[
+                    max((_pose_similarity(source_pose, reference_pose)
+                         for reference_pose in group["poses"]),
+                        default=0.0)
+                    for group in pose_groups]
+                for source_pose in source_poses]
+            if self.stop_cb and self.stop_cb():
+                try:
+                    pose_model.close()
+                except Exception:
+                    pass
+                return []
+            pose_matrix = np.asarray(pose_rows, dtype=np.float32).T
+            count = min(pose_matrix.shape[1], len(scores))
+            if count:
+                # The second-strongest reference is the consensus signal.  A
+                # single accidental pose cannot override the visual pipeline.
+                pose_ordered = np.sort(pose_matrix[:, :count], axis=0)
+                top_two_pose = np.mean(pose_ordered[-2:], axis=0)
+                self._last_scene_pose_consensus = top_two_pose.copy()
+
+                # Calibrate pose against this video rather than treating a
+                # fixed Procrustes distance as universally meaningful.  Body
+                # configurations common in the source receive little weight;
+                # only its rarest 2.5 percent can become a strong semantic
+                # match.  A three-sample maximum represents a short temporal
+                # neighbourhood: compression, motion blur, or one occluded
+                # frame must not split an otherwise coherent moment.
+                temporal_pose = top_two_pose.copy()
+                if count > 1:
+                    temporal_pose[1:] = np.maximum(
+                        temporal_pose[1:], top_two_pose[:-1])
+                    temporal_pose[:-1] = np.maximum(
+                        temporal_pose[:-1], top_two_pose[1:])
+                valid_pose = top_two_pose[top_two_pose > 0.0]
+                pose_percentile = np.zeros(count, dtype=np.float32)
+                if len(valid_pose) >= 16:
+                    ordered_pose = np.sort(valid_pose)
+                    pose_percentile = (
+                        np.searchsorted(
+                            ordered_pose, temporal_pose, side="right") /
+                        float(len(ordered_pose))).astype(np.float32)
+                pose_score = np.clip(
+                    (pose_percentile - .975) / .025, 0.0, 1.0)
+                pose_score = .72 + .26 * pose_score
+                pose_score[pose_percentile < .975] = 0.0
+                structural_consensus = (
+                    .65 * best[:count] +
+                    .35 * np.mean(ordered[-2:, :count], axis=0))
+                semantic_score = (
+                    .25 * structural_consensus + .75 * pose_score)
+                # Multiple usable human references express a shared semantic
+                # request.  In that case pose consensus is the gate, while
+                # structure distinguishes similarly posed occurrences.  The
+                # original structural pipeline remains the fallback when pose
+                # evidence is absent or MediaPipe is unavailable.
+                scores[:count] = semantic_score
+                pose_consensus = top_two_pose
+        if pose_model is not None:
+            try:
+                pose_model.close()
+            except Exception:
+                pass
+
+        # General semantic retrieval is a separate evidence path.  It scans
+        # the source once, persists compact embeddings, and learns the query
+        # relative to this video's own background distribution.  A candidate
+        # must be both an extreme semantic neighbor and a robust outlier; high
+        # rank alone is insufficient because every unrelated query has a
+        # mathematical nearest neighbor.
+        if semantic_model_available() and not (
+                self.stop_cb and self.stop_cb()):
+            try:
+                pre_semantic_scores = scores.copy()
+                with SemanticEncoder(self.acceleration) as encoder:
+                    source_semantic = self._source_semantic_embeddings(encoder)
+                    if len(source_semantic) == len(scores):
+                        semantic_rows = []
+                        semantic_centroids = []
+                        for group in groups:
+                            reference_vectors = encoder.encode(
+                                group["neural_frames"], stop_cb=self.stop_cb)
+                            if not len(reference_vectors):
+                                continue
+                            semantic_rows.append(np.max(
+                                reference_vectors @ source_semantic.T,
+                                axis=0))
+                            centroid = np.mean(reference_vectors, axis=0)
+                            centroid /= max(
+                                float(np.linalg.norm(centroid)), 1e-9)
+                            semantic_centroids.append(centroid)
+                        if semantic_rows:
+                            semantic_group_scores = np.stack(
+                                semantic_rows).astype(np.float32)
+                            ordered_semantic = np.sort(
+                                semantic_group_scores, axis=0)
+                            consensus_count = min(
+                                2, len(ordered_semantic))
+                            semantic_consensus = np.mean(
+                                ordered_semantic[-consensus_count:], axis=0)
+                            query_centroid = np.mean(
+                                semantic_centroids, axis=0)
+                            query_centroid /= max(
+                                float(np.linalg.norm(query_centroid)), 1e-9)
+                            centroid_score = source_semantic @ query_centroid
+                            semantic_raw = (
+                                .55 * semantic_consensus +
+                                .45 * centroid_score)
+
+                            # Diagonal shrinkage whitens common content in the
+                            # source.  Repeated backgrounds/people become the
+                            # unlabeled negative distribution, while features
+                            # shared by the references retain discriminative
+                            # weight.  This is a bounded positive-unlabeled
+                            # classifier requiring no training iterations.
+                            source_mean = np.mean(source_semantic, axis=0)
+                            source_variance = np.var(
+                                source_semantic, axis=0)
+                            variance_floor = max(
+                                float(np.mean(source_variance)), 1e-6)
+                            scale = np.sqrt(
+                                .75 * source_variance +
+                                .25 * variance_floor)
+                            whitened_source = (
+                                source_semantic - source_mean) / scale
+                            whitened_source /= np.maximum(
+                                np.linalg.norm(
+                                    whitened_source, axis=1, keepdims=True),
+                                1e-9)
+                            whitened_query = (
+                                query_centroid - source_mean) / scale
+                            whitened_query /= max(
+                                float(np.linalg.norm(whitened_query)), 1e-9)
+                            contrast = whitened_source @ whitened_query
+                            raw_rank = _percentile_ranks(semantic_raw)
+                            contrast_rank = _percentile_ranks(contrast)
+                            semantic_percentile = (
+                                .85 * raw_rank + .15 * contrast_rank)
+                            median = float(np.median(semantic_raw))
+                            mad = float(np.median(np.abs(
+                                semantic_raw - median)))
+                            robust_sigma = max(1.4826 * mad, 1e-4)
+                            robust_z = (
+                                semantic_raw - median) / robust_sigma
+                            # Raw semantic rarity carries the main decision.
+                            # Contrast against this particular source is a
+                            # veto against ubiquitous backgrounds, not a
+                            # second equally weighted classifier: some valid
+                            # concepts legitimately repeat throughout a film.
+                            (semantic_reference_support,
+                             semantic_support_count,
+                             semantic_required_support) = (
+                                _semantic_reference_consensus(
+                                    semantic_group_scores))
+                            reference_consensus = (
+                                semantic_support_count >=
+                                semantic_required_support)
+                            if (any(group["is_video"] for group in groups) or
+                                    len(groups) >= 3):
+                                broad = np.flatnonzero(
+                                    (raw_rank >= .90) &
+                                    (semantic_support_count >= max(
+                                        1, semantic_required_support - 1)))
+                                if len(broad):
+                                    ranked_broad = broad[np.argsort(
+                                        semantic_raw[broad])[::-1]]
+                                    semantic_relation_candidates = (
+                                        ranked_broad[:128])
+                            rare = ((raw_rank >= .980) &
+                                    (contrast_rank >= .850) &
+                                    (robust_z >= 1.25) &
+                                    reference_consensus)
+                            semantic_confidence = np.zeros_like(
+                                semantic_raw, dtype=np.float32)
+                            semantic_confidence[rare] = (
+                                .72 + .26 * np.clip(
+                                    (raw_rank[rare] - .980) /
+                                    .020, 0.0, 1.0))
+                            # One weak/occluded second must not punch a hole in
+                            # a coherent result, but dilation remains bounded
+                            # to the immediate temporal neighborhood.
+                            temporal_semantic = semantic_confidence.copy()
+                            if len(temporal_semantic) > 1:
+                                temporal_semantic[1:] = np.maximum(
+                                    temporal_semantic[1:],
+                                    semantic_confidence[:-1])
+                                temporal_semantic[:-1] = np.maximum(
+                                    temporal_semantic[:-1],
+                                    semantic_confidence[1:])
+                            structural_confidence = np.clip(
+                                (structural_scores - .50) / .40,
+                                0.0, 1.0)
+                            prior_confidence = np.clip(
+                                (pre_semantic_scores - .50) / .40,
+                                0.0, 1.0)
+                            corroboration = np.maximum(
+                                structural_confidence, prior_confidence)
+                            semantic_path = (
+                                .80 * temporal_semantic +
+                                .20 * corroboration)
+                            # Once the semantic model is available it becomes
+                            # the gate.  Geometry/pose may corroborate a
+                            # concept but cannot emit unrelated results alone.
+                            # This deliberate abstention policy is the key
+                            # protection against plausible-looking false hits.
+                            scores = semantic_path
+                            self._last_scene_semantic_percentile = (
+                                semantic_percentile.copy())
+                            if self.progress_cb:
+                                self.progress_cb({
+                                    "stage": "scene_semantic",
+                                    "current": len(source_semantic),
+                                    "total": len(source_semantic),
+                                })
+            except Exception as exc:
+                # The AI pack is an optional precision layer.  The numerical
+                # structural/pose pipeline remains fully functional without
+                # it or when a third-party runtime cannot be loaded.
+                semantic_group_scores = None
+                semantic_percentile = None
+                semantic_reference_support = None
+                semantic_support_count = None
+                if self.progress_cb:
+                    self.progress_cb({
+                        "stage": "scene_semantic_fallback",
+                        "error": str(exc),
+                    })
         best_overall = float(np.max(scores))
         if best_overall < float(confidence):
             return []
@@ -812,6 +1444,162 @@ class ReconstructionEngine:
                 groups_found.append(current)
                 current = [index]
         groups_found.append(current)
+        relation_temporal_context = False
+
+        # Global semantic embeddings deliberately understand broad concepts.
+        # Their remaining finalists are reranked by a tiny pose-trained visual
+        # backbone which is substantially more sensitive to multiperson
+        # arrangement.  It runs only on candidate peaks and references, never
+        # over the full source, so modest computers retain bounded cost.
+        if (len(groups) > 1 and groups_found and
+                semantic_percentile is not None and
+                pose_semantic_model_available()):
+            try:
+                broad_relation = (
+                    semantic_relation_candidates is not None and
+                    (any(group["is_video"] for group in groups) or
+                     len(groups) >= 3))
+                if broad_relation:
+                    candidate_peaks = sorted(
+                        int(index) for index in semantic_relation_candidates)
+                else:
+                    candidate_peaks = [
+                        indexes[int(np.argmax(scores[indexes]))]
+                        for indexes in groups_found]
+                capture = cv2.VideoCapture(self.source)
+                candidate_frames = []
+                candidate_results = []
+                try:
+                    for result_index, peak_index in enumerate(candidate_peaks):
+                        capture.set(
+                            cv2.CAP_PROP_POS_MSEC,
+                            float(self.source_times[peak_index]) * 1000.0)
+                        ok, frame = capture.read()
+                        if ok and frame is not None:
+                            candidate_frames.append(frame)
+                            candidate_results.append(result_index)
+                finally:
+                    capture.release()
+                if candidate_frames:
+                    with PoseSemanticEncoder(self.acceleration) as encoder:
+                        reference_vectors = []
+                        for group in groups:
+                            vectors = encoder.encode(
+                                group["neural_frames"], self.stop_cb)
+                            reference_vectors.append(vectors)
+                        candidate_vectors = encoder.encode(
+                            candidate_frames, self.stop_cb)
+                    if len(candidate_vectors) == len(candidate_frames):
+                        relation_rows = []
+                        for vectors in reference_vectors:
+                            if len(vectors):
+                                relation_rows.append(np.max(
+                                    vectors @ candidate_vectors.T, axis=0))
+                        if relation_rows:
+                            relation_matrix = np.stack(relation_rows)
+                            required = min(
+                                len(relation_matrix),
+                                max(2, int(np.ceil(
+                                    len(relation_matrix) * .60))))
+                            relation_scores = np.mean(
+                                np.sort(relation_matrix, axis=0)[-required:],
+                                axis=0)
+                            best_relation = float(np.max(relation_scores))
+                            spread = best_relation - float(
+                                np.min(relation_scores))
+                            # Filter only when this independent model has a
+                            # meaningful margin. Near-ties contain no honest
+                            # evidence and must not be resolved arbitrarily.
+                            if spread >= .025:
+                                # Precision is more valuable than recall in a
+                                # search result: candidates outside a narrow,
+                                # independently measured composition margin
+                                # are omitted instead of presented as guesses.
+                                gate = best_relation - .015
+                                if broad_relation:
+                                    accepted_indexes = []
+                                    for relation_index, value in enumerate(
+                                            relation_scores):
+                                        if float(value) < gate:
+                                            continue
+                                        source_index = candidate_peaks[
+                                            relation_index]
+                                        relation_confidence = (
+                                            .72 + .26 * np.clip(
+                                                (float(value) - gate) /
+                                                max(best_relation - gate,
+                                                    1e-6), 0.0, 1.0))
+                                        scores[source_index] = max(
+                                            float(scores[source_index]),
+                                            float(relation_confidence))
+                                        accepted_indexes.append(source_index)
+                                    accepted_indexes.sort()
+                                    relation_clusters = []
+                                    for index in accepted_indexes:
+                                        if (relation_clusters and
+                                                self.source_times[index] -
+                                                self.source_times[
+                                                    relation_clusters[-1][-1]] <=
+                                                max(18.0,
+                                                    self.sample_interval * 18)):
+                                            relation_clusters[-1].append(index)
+                                        else:
+                                            relation_clusters.append([index])
+                                    # A reference video describes an activity
+                                    # through repeated observations. Isolated
+                                    # nearest neighbors are therefore weaker
+                                    # evidence than a temporally persistent
+                                    # concentration. Keep dense occurrences;
+                                    # if none exists, abstain to the single
+                                    # strongest candidate instead of emitting
+                                    # a timeline full of guesses.
+                                    dense_clusters = [
+                                        cluster for cluster in relation_clusters
+                                        if len(cluster) >= 3
+                                    ]
+                                    if dense_clusters:
+                                        strongest_count = max(
+                                            len(cluster)
+                                            for cluster in dense_clusters)
+                                        filtered = [
+                                            cluster for cluster in dense_clusters
+                                            if len(cluster) == strongest_count
+                                        ]
+                                    else:
+                                        filtered = []
+                                    if not filtered and len(relation_scores):
+                                        strongest = candidate_peaks[int(
+                                            np.argmax(relation_scores))]
+                                        filtered = [[strongest]]
+                                else:
+                                    accepted_results = {
+                                        candidate_results[index]
+                                        for index, value in enumerate(
+                                            relation_scores)
+                                        if float(value) >= gate
+                                    }
+                                    filtered = [
+                                        indexes for result_index, indexes in
+                                        enumerate(groups_found)
+                                        if result_index in accepted_results
+                                    ]
+                                if filtered:
+                                    groups_found = filtered
+                                    relation_temporal_context = broad_relation
+                            self._last_scene_relation_scores = (
+                                relation_scores.copy())
+                            if self.progress_cb:
+                                self.progress_cb({
+                                    "stage": "scene_relation",
+                                    "current": len(candidate_frames),
+                                    "total": len(candidate_frames),
+                                })
+            except Exception as exc:
+                if self.progress_cb:
+                    self.progress_cb({
+                        "stage": "scene_relation_fallback",
+                        "error": str(exc),
+                    })
 
         results = []
         reference_bank = np.concatenate([
@@ -824,6 +1612,13 @@ class ReconstructionEngine:
         for indexes in groups_found:
             local_scores = scores[indexes]
             peak_index = indexes[int(np.argmax(local_scores))]
+            pose_led = bool(
+                pose_percentile is not None and
+                peak_index < len(pose_percentile) and
+                pose_percentile[peak_index] >= .975)
+            # When semantic inference succeeded, every surviving score came
+            # through its gate (including one-sample temporal persistence).
+            semantic_led = semantic_percentile is not None
             start = max(0.0, float(self.source_times[indexes[0]]) -
                         self.sample_interval * .5)
             end = min(timing.duration,
@@ -833,6 +1628,17 @@ class ReconstructionEngine:
                 center = float(self.source_times[peak_index])
                 start = max(0.0, center - self.sample_interval * .5)
                 end = min(timing.duration, center + self.sample_interval * .5)
+            if relation_temporal_context:
+                # Sparse semantic confirmations identify the occurrence, not
+                # necessarily its first/last meaningful frame. Add bounded,
+                # duration-aware handles so exports contain the surrounding
+                # action without reopening the acceptance gate to unrelated
+                # candidates.
+                context = min(10.0, max(5.0, (end - start) * .15))
+                start = max(0.0, start - context)
+                end = min(timing.duration, end + context)
+                start, end = self._scene_context_bounds(
+                    float(self.source_times[peak_index]), start, end, timing)
             # Refine only a bounded neighborhood.  This gives frame-near
             # boundaries without paying native-frame analysis over the whole
             # source.  A lower hysteresis threshold keeps the complete shot
@@ -844,7 +1650,7 @@ class ReconstructionEngine:
                 self.source, window_start,
                 max(1.0 / refinement_fps, window_end - window_start),
                 refinement_fps, self.stop_cb)
-            if len(refined):
+            if len(refined) and not pose_led and not semantic_led:
                 refined_scores = np.empty(len(refined), dtype=np.float32)
                 for chunk_start in range(0, len(refined), 32):
                     chunk_end = min(len(refined), chunk_start + 32)
@@ -896,6 +1702,59 @@ class ReconstructionEngine:
                     .66, best[peak_index] - .055)
             ]
             evidence = int(np.sum(support_matrix[:, peak_index]))
+            if pose_led and pose_matrix is not None:
+                pose_evidence_index = max(
+                    indexes,
+                    key=lambda index: (
+                        float(pose_consensus[index])
+                        if (pose_consensus is not None and
+                            index < len(pose_consensus)) else 0.0))
+                pose_at_peak = pose_matrix[:, pose_evidence_index]
+                pose_limit = max(
+                    .04, float(np.max(pose_at_peak)) - .06)
+                pose_contributing = [
+                    group["path"]
+                    for group, similarity in zip(
+                        pose_groups, pose_at_peak)
+                    if similarity >= pose_limit
+                ]
+                contributing = list(dict.fromkeys(
+                    contributing + pose_contributing))
+                evidence = max(
+                    evidence,
+                    int(np.count_nonzero(pose_at_peak >= pose_limit)))
+            if semantic_led and semantic_group_scores is not None:
+                semantic_evidence_index = peak_index
+                if semantic_support_count is not None:
+                    semantic_evidence_index = max(
+                        indexes,
+                        key=lambda index: (
+                            int(semantic_support_count[index]),
+                            float(np.mean(
+                                semantic_group_scores[:, index]))))
+                semantic_at_peak = semantic_group_scores[
+                    :, semantic_evidence_index]
+                if semantic_reference_support is not None:
+                    supported = semantic_reference_support[
+                        :, semantic_evidence_index]
+                else:
+                    semantic_limit = max(
+                        .10, float(np.max(semantic_at_peak)) - .06)
+                    supported = semantic_at_peak >= semantic_limit
+                semantic_contributing = [
+                    group["path"] for group, accepted in zip(groups, supported)
+                    if accepted
+                ]
+                contributing = list(dict.fromkeys(
+                    contributing + semantic_contributing))
+                evidence = max(
+                    evidence, int(np.count_nonzero(supported)))
+            if (not contributing and semantic_group_scores is not None and
+                    len(groups) == 1):
+                semantic_at_peak = semantic_group_scores[:, peak_index]
+                strongest = int(np.argmax(semantic_at_peak))
+                contributing = [groups[strongest]["path"]]
+                evidence = max(1, evidence)
             results.append({
                 "start_seconds": start,
                 "end_seconds": max(start + 1.0 / timing.fps, end),
