@@ -44,6 +44,7 @@ class SceneEngine:
         self._last_preview_ratio = -1
         self._keyframes_cache = None
         self._has_audio_cache = None
+        self._audio_stream_count_cache = None
         self._preview_cap = None
         self._preview_lock = threading.Lock()
         self._preview_thread = None
@@ -216,6 +217,7 @@ class SceneEngine:
         self._duration = None
         self._total_frames = None
         self._has_audio_cache = None
+        self._audio_stream_count_cache = None
         self._ffmpeg_proc = None
         try:
             with self._ffmpeg_proc_lock:
@@ -1659,8 +1661,10 @@ class SceneEngine:
                      if bitrate and encoder == "cpu" else [])
         command = [
             "ffmpeg", "-y", "-v", "error", "-i", self.video,
-            "-map", "0:v:0", "-map",
-            f"0:a:{self._audio_stream_index()}?", *codec, *rate_opts,
+            "-map", "0:v:0", "-map", (
+                "0:a?" if self._preserve_all_audio_streams() else
+                f"0:a:{self._audio_stream_index()}?"),
+            *codec, *rate_opts,
             "-force_key_frames", f"expr:gte(t,n_forced*{interval:.12g})",
             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
             "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1",
@@ -2101,12 +2105,15 @@ class SceneEngine:
 
     def _run_ffmpeg_copy(self, start, end, output):
         duration = end - start
+        audio_map = (
+            "0:a?" if self._preserve_all_audio_streams() else
+            f"0:a:{self._audio_stream_index()}?")
         cmd = ["ffmpeg", "-y", "-ss", f"{start:.6f}",
                "-i", self.video, "-t", f"{duration:.6f}",
-               "-map", "0:v:0", "-map",
-               f"0:a:{self._audio_stream_index()}?", "-sn", "-dn",
+               "-map", "0:v:0", "-map", audio_map, "-sn", "-dn",
                "-map_metadata", "-1", "-map_chapters", "-1",
-               "-c", "copy", "-avoid_negative_ts", "make_zero",
+               "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+               "-avoid_negative_ts", "make_zero",
                "-muxpreload", "0", "-muxdelay", "0", output]
         result = self._run_ffmpeg_tracked(cmd, timeout=300)
         if result.returncode != 0:
@@ -2116,6 +2123,24 @@ class SceneEngine:
 
     def _audio_stream_index(self):
         return max(0, int(self.cfg.get("AUDIO_STREAM_INDEX", 0) or 0))
+
+    def _preserve_all_audio_streams(self):
+        return bool(self.cfg.get("PRESERVE_ALL_AUDIO_STREAMS", False))
+
+    def _audio_stream_count(self):
+        if self._audio_stream_count_cache is not None:
+            return self._audio_stream_count_cache
+        cmd = ["ffprobe", "-v", "error", "-select_streams", "a",
+               "-show_entries", "stream=index", "-of", "csv=p=0",
+               self.video]
+        try:
+            output = check_output_hidden_cancelable(
+                cmd, stop_cb=lambda: self._stop).decode(errors="ignore")
+            self._audio_stream_count_cache = len([
+                line for line in output.splitlines() if line.strip()])
+        except Exception:
+            self._audio_stream_count_cache = 0
+        return self._audio_stream_count_cache
 
     def _has_audio_stream(self):
         if self._has_audio_cache is not None:
@@ -2153,14 +2178,24 @@ class SceneEngine:
                   f"end={local_audio_end:.9f},setpts=PTS-STARTPTS")
         else:
             vf = f"trim=start_frame={local_start_frame}:end_frame={local_end_frame},setpts=PTS-STARTPTS"
-        if self._has_audio_stream():
-            audio_index = self._audio_stream_index()
-            filter_complex = (
-                f"[0:v]{vf}[v];"
-                f"[0:a:{audio_index}]atrim=start={local_audio_start:.6f}:end={local_audio_end:.6f},"
-                f"asetpts=PTS-STARTPTS[a]"
-            )
-            maps = ["-filter_complex", filter_complex, "-map", "[v]", "-map", "[a]"]
+        if self._preserve_all_audio_streams():
+            audio_indices = list(range(self._audio_stream_count()))
+        elif self._has_audio_stream():
+            audio_indices = [self._audio_stream_index()]
+        else:
+            audio_indices = []
+        if audio_indices:
+            audio_filters = []
+            for output_index, audio_index in enumerate(audio_indices):
+                audio_filters.append(
+                    f"[0:a:{audio_index}]atrim=start={local_audio_start:.6f}:"
+                    f"end={local_audio_end:.6f},asetpts=PTS-STARTPTS"
+                    f"[a{output_index}]")
+            filter_complex = ";".join([
+                f"[0:v]{vf}[v]", *audio_filters])
+            maps = ["-filter_complex", filter_complex, "-map", "[v]"]
+            for output_index in range(len(audio_indices)):
+                maps.extend(["-map", f"[a{output_index}]"])
             audio_opts = ["-c:a", "aac", "-b:a", "192k"]
         else:
             maps = ["-vf", vf]

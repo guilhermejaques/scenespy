@@ -108,6 +108,7 @@ class MediaItem:
     reconstruction_source_timing: dict = field(default_factory=dict)
     reconstruction_image_match: dict = field(default_factory=dict)
     reconstruction_audio_matches: list[dict] = field(default_factory=list)
+    reconstruction_audio_segments: list[dict] = field(default_factory=list)
 
     def seconds_for_frame(self, frame: int | float) -> float:
         """Map a frame onto the player's canonical media duration."""

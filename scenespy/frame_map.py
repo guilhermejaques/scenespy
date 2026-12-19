@@ -79,6 +79,28 @@ class FrameMap:
         source = self.to_source(frame, allow_endpoint=True)
         return 0.0 if source is None else source / fps
 
+    def analysis_range_to_source(self, start, end):
+        """Split an analysis-frame range into contiguous original ranges.
+
+        Float coordinates are retained so time-scaled Restoration segments do
+        not lose sub-frame precision at an edit boundary.
+        """
+        start = max(0.0, min(float(start), float(self.analysis_frames)))
+        end = max(start, min(float(end), float(self.analysis_frames)))
+        chunks = []
+        for analysis_start, analysis_end, source in self._pieces:
+            overlap_start = max(start, float(analysis_start))
+            overlap_end = min(end, float(analysis_end))
+            if overlap_end <= overlap_start:
+                continue
+            chunks.append((
+                overlap_start,
+                overlap_end,
+                float(source.start) + overlap_start - analysis_start,
+                float(source.start) + overlap_end - analysis_start,
+            ))
+        return chunks
+
     def mapped_boundaries(self, analysis_boundaries):
         boundaries = {0, self.total_frames}
         for source in self.ranges:
@@ -103,7 +125,8 @@ class FrameMap:
 
 
 def create_analysis_proxy(source, target, mapping, fps, stop_cb=None,
-                          timings=None, audio_stream_index=None):
+                          timings=None, audio_stream_index=None,
+                          frame_times=None, duration=None):
     """Create an exact-frame, video-only concatenation for model analysis."""
     if not mapping.ranges:
         raise ValueError("At least one included sequence is required")
@@ -117,7 +140,7 @@ def create_analysis_proxy(source, target, mapping, fps, stop_cb=None,
     metadata_path = target_path.with_suffix(target_path.suffix + ".cache.json")
     source_stat = source_path.stat()
     cache_key = {
-        "version": 1,
+        "version": 2,
         "source": str(source_path),
         "source_size": int(source_stat.st_size),
         "source_mtime_ns": int(source_stat.st_mtime_ns),
@@ -125,6 +148,7 @@ def create_analysis_proxy(source, target, mapping, fps, stop_cb=None,
         "analysis_frames": int(mapping.analysis_frames),
         "ranges": [[item.start, item.end] for item in mapping.ranges],
         "audio_stream_index": audio_stream_index,
+        "vfr_timing": bool(frame_times),
     }
     try:
         cached_metadata = json.loads(
@@ -159,6 +183,18 @@ def create_analysis_proxy(source, target, mapping, fps, stop_cb=None,
     trims = []
     outputs = []
     audio_outputs = []
+    frame_times = list(frame_times or [])
+
+    def boundary_seconds(frame):
+        frame = max(0, int(frame))
+        if frame_times:
+            if frame < len(frame_times):
+                return max(0.0, float(frame_times[frame]))
+            if duration is not None:
+                return max(0.0, float(duration))
+            return max(0.0, float(frame_times[-1]) + 1.0 / float(fps))
+        return frame / float(fps)
+
     for index, frame_range in enumerate(mapping.ranges):
         input_label = source_label or f"[s{index}]"
         output_label = f"[v{index}]"
@@ -170,8 +206,8 @@ def create_analysis_proxy(source, target, mapping, fps, stop_cb=None,
             audio_input = audio_source_label or f"[as{index}]"
             audio_output = f"[a{index}]"
             trims.append(
-                f"{audio_input}atrim=start={frame_range.start / float(fps):.12f}:"
-                f"end={frame_range.end / float(fps):.12f},"
+                f"{audio_input}atrim=start={boundary_seconds(frame_range.start):.12f}:"
+                f"end={boundary_seconds(frame_range.end):.12f},"
                 f"asetpts=PTS-STARTPTS{audio_output}")
             audio_outputs.append(audio_output)
     if include_audio:

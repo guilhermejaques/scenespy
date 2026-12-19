@@ -68,6 +68,8 @@ class VideoTiming:
     height: int = 0
     has_audio: bool = False
     audio_tracks: int = 0
+    video_start: float = 0.0
+    audio_start: float = 0.0
 
 
 def _read_exact(stream, size):
@@ -237,7 +239,7 @@ def probe_video_timing(path):
         ffprobe_path(),
         "-v", "error",
         "-show_entries", (
-            "stream=codec_type,avg_frame_rate,r_frame_rate,nb_frames,width,height,duration:"
+            "stream=codec_type,avg_frame_rate,r_frame_rate,nb_frames,width,height,duration,start_time:"
             "format=duration"),
         "-of", "json", str(path),
     ]
@@ -270,10 +272,43 @@ def probe_video_timing(path):
         raise RuntimeError("The video has invalid timing information")
     audio_track_count = sum(
         item.get("codec_type") == "audio" for item in streams)
+    try:
+        video_start = float(stream.get("start_time") or 0.0)
+    except (TypeError, ValueError):
+        video_start = 0.0
+    audio_starts = []
+    for item in streams:
+        if item.get("codec_type") != "audio":
+            continue
+        try:
+            audio_starts.append(float(item.get("start_time") or 0.0))
+        except (TypeError, ValueError):
+            pass
+    audio_start = min(audio_starts) if audio_starts else video_start
     return VideoTiming(
         fps, duration, max(1, total_frames),
         int(stream.get("width") or 0), int(stream.get("height") or 0),
-        audio_track_count > 0, audio_track_count)
+        audio_track_count > 0, audio_track_count,
+        video_start, audio_start)
+
+
+def _probe_video_packet_count(path):
+    """Count encoded video packets without decoding the rendered file."""
+    command = [
+        ffprobe_path(), "-v", "error", "-select_streams", "v:0",
+        "-count_packets", "-show_entries", "stream=nb_read_packets",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+    ]
+    completed = subprocess.run(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL, env=external_process_env(),
+        creationflags=CREATE_NO_WINDOW, check=False)
+    if completed.returncode:
+        return 0
+    try:
+        return max(0, int(completed.stdout.decode().strip()))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _structural_descriptor(gray):
@@ -3001,6 +3036,139 @@ class ReconstructionEngine:
                 item.confidence, item.matched, item.mirrored))
         return complete
 
+    def realign_segments(self, reference, segments, radius_seconds=3.0):
+        """Correct a context match whose internal source clock is displaced.
+
+        Coarse temporal continuity can select the right shot but the wrong
+        moment when motion repeats inside that shot.  Compare several points
+        across each segment and accept only a clear, non-edge improvement.
+        Reference boundaries never move, so transitions and target duration
+        remain authoritative.
+        """
+        items = list(segments)
+        if not items:
+            return []
+        source_timing = probe_video_timing(self.source)
+        reference_timing = probe_video_timing(reference)
+        radius = max(.25, float(radius_seconds))
+        refined = []
+        matched_total = sum(bool(item.matched) for item in items)
+        matched_done = 0
+        for item in items:
+            if self.stop_cb and self.stop_cb():
+                return items
+            duration = float(item.reference_end - item.reference_start)
+            # Fast edits commonly contain 0.25-0.75 s clips. Skipping those
+            # allowed a consistent context match to stay displaced for the
+            # entire montage. Three interior observations are still enough
+            # for the strict median/floor acceptance below.
+            if (not item.matched or item.source_start is None or
+                    item.source_end is None):
+                refined.append(item)
+                continue
+            if duration < .20:
+                refined.append(item)
+                matched_done += 1
+                if self.progress_cb:
+                    self.progress_cb({
+                        "stage": "temporal_verify", "current": matched_done,
+                        "total": matched_total, "shift": 0.0})
+                continue
+            source_span = float(item.source_end) - float(item.source_start)
+            speed = source_span / max(duration, 1e-9)
+            needs_verification = bool(
+                float(item.confidence) < .90 or not (.72 <= speed <= 1.40))
+            if not needs_verification:
+                # Strong ordinary-speed matches already survived coarse,
+                # learned and boundary verification. Re-seeking hundreds of
+                # frames here adds no information and can starve the desktop.
+                refined.append(item)
+                matched_done += 1
+                if self.progress_cb:
+                    self.progress_cb({
+                        "stage": "temporal_verify", "current": matched_done,
+                        "total": matched_total, "shift": 0.0})
+                continue
+            margin = min(.30, duration * .15)
+            sample_count = max(3, min(7, round(duration / .75)))
+            reference_times = np.linspace(
+                item.reference_start + margin,
+                item.reference_end - margin, sample_count).tolist()
+            speed = ((float(item.source_end) - float(item.source_start)) /
+                     max(duration, 1e-9))
+            expected = [
+                float(item.source_start) +
+                (seconds - float(item.reference_start)) * speed
+                for seconds in reference_times]
+            coarse_shifts = np.arange(-radius, radius + .125, .25)
+            coarse_shifts = [
+                float(shift) for shift in coarse_shifts
+                if expected[0] + shift >= 0 and
+                expected[-1] + shift <= source_timing.duration]
+            if not coarse_shifts:
+                refined.append(item)
+                continue
+            reference_frames = self._frames_at_times(
+                reference, reference_times, self.stop_cb, size=(320, 180))
+            source_queries = [
+                value + shift for shift in coarse_shifts for value in expected]
+            source_frames = self._frames_at_times(
+                self.source, source_queries, self.stop_cb, size=(320, 180))
+            if (len(reference_frames) < 3 or
+                    len(source_frames) < len(expected)):
+                refined.append(item)
+                continue
+            reference_descriptors = {
+                seconds: frame_descriptor(frame)
+                for seconds, frame in reference_frames.items()}
+            source_descriptors = {
+                seconds: frame_descriptor(frame)
+                for seconds, frame in source_frames.items()}
+
+            def shift_score(shift):
+                values = []
+                for reference_seconds, source_seconds in zip(
+                        reference_times, expected):
+                    left = reference_descriptors.get(float(reference_seconds))
+                    right = source_descriptors.get(float(source_seconds + shift))
+                    if left is not None and right is not None:
+                        values.append(descriptor_similarity(left, right))
+                if len(values) < 3:
+                    return -1.0, -1.0
+                return float(np.median(values)), float(np.quantile(values, .25))
+
+            scored = [(shift_score(shift), shift) for shift in coarse_shifts]
+            (best_median, best_floor), best_shift = max(
+                scored, key=lambda value: (value[0][0], value[0][1],
+                                           -abs(value[1])))
+            baseline = next((score for score, shift in scored
+                             if abs(shift) < 1e-9), (-1.0, -1.0))
+            baseline_median, baseline_floor = baseline
+            at_search_edge = abs(best_shift) >= radius - .01
+            improvement = best_median - baseline_median
+            floor_improvement = best_floor - baseline_floor
+            trustworthy = bool(
+                not at_search_edge and best_median >= .78 and
+                best_floor >= .58 and
+                improvement >= (.025 if baseline_median >= .88 else .045) and
+                floor_improvement >= -.015)
+            if trustworthy and abs(best_shift) >= .01:
+                item = ReconstructionSegment(
+                    item.reference_start, item.reference_end,
+                    float(item.source_start) + best_shift,
+                    float(item.source_end) + best_shift,
+                    min(1.0, max(float(item.confidence), best_median)),
+                    True, item.mirrored)
+            refined.append(item)
+            matched_done += 1
+            if self.progress_cb:
+                self.progress_cb({
+                    "stage": "temporal_verify", "current": matched_done,
+                    "total": matched_total,
+                    "shift": best_shift if trustworthy else 0.0,
+                })
+        return refined
+
     @staticmethod
     def matches_to_segments(matches, interval_seconds=1.0,
                             minimum_similarity=0.78,
@@ -3158,6 +3326,7 @@ class ReconstructionEngine:
         if not items:
             raise ValueError("At least one reconstruction segment is required")
         reference_timing = probe_video_timing(reference)
+        source_timing = probe_video_timing(self.source)
         if reference_timing.width <= 0 or reference_timing.height <= 0:
             raise RuntimeError("The reference video resolution is unavailable")
         destination = Path(output).resolve()
@@ -3173,6 +3342,9 @@ class ReconstructionEngine:
         total_output_frames = max(
             1, int(reference_timing.total_frames or
                    round(reference_timing.duration * fps)))
+        video_delay = max(
+            0.0, float(reference_timing.video_start) -
+            float(reference_timing.audio_start))
         previous_end_frame = 0
         for item_index, item in enumerate(items):
             start_frame = previous_end_frame
@@ -3187,21 +3359,51 @@ class ReconstructionEngine:
             duration = frame_count / fps
             label = f"v{len(labels)}"
             labels.append(f"[{label}]")
-            if item.matched:
-                source_duration = max(
-                    1e-9, float(item.source_end) - float(item.source_start))
-                time_scale = duration / source_duration
+            source_start = (float(item.source_start)
+                            if item.source_start is not None else -1.0)
+            source_end = (float(item.source_end)
+                          if item.source_end is not None else -1.0)
+            source_duration = source_end - source_start
+            source_valid = bool(
+                item.matched and 0 <= source_start < source_timing.duration and
+                source_end >= source_start)
+            if source_valid:
                 orientation_filter = "hflip," if item.mirrored else ""
-                filters.append(
-                    f"[0:v]trim=start={item.source_start:.9f}:end={item.source_end:.9f},"
-                    f"setpts={time_scale:.12f}*(PTS-STARTPTS),"
-                    f"{orientation_filter}"
-                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
-                    f"fps={fps:.12f},"
-                    f"tpad=stop_mode=clone:stop_duration={duration + 1 / fps:.9f},"
-                    f"trim=end_frame={frame_count},setpts=PTS-STARTPTS[{label}]"
-                )
+                source_frame_duration = 1.0 / max(source_timing.fps, 1e-9)
+                if source_duration < source_frame_duration * .5:
+                    # A repeated coarse match represents a freeze/very slow
+                    # transition, not an empty interval. Decode one real base
+                    # frame and clone it for the target segment duration so
+                    # later clips never collapse toward the left.
+                    frozen_end = min(
+                        source_timing.duration,
+                        source_start + source_frame_duration * 1.25)
+                    filters.append(
+                        f"[0:v]trim=start={source_start:.9f}:end={frozen_end:.9f},"
+                        "setpts=PTS-STARTPTS,"
+                        f"{orientation_filter}"
+                        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+                        f"fps={fps:.12f},"
+                        f"tpad=stop_mode=clone:stop_duration="
+                        f"{duration + 1 / fps:.9f},"
+                        f"trim=end_frame={frame_count},"
+                        f"setpts=PTS-STARTPTS[{label}]"
+                    )
+                else:
+                    time_scale = duration / source_duration
+                    filters.append(
+                        f"[0:v]trim=start={source_start:.9f}:end={source_end:.9f},"
+                        f"setpts={time_scale:.12f}*(PTS-STARTPTS),"
+                        f"{orientation_filter}"
+                        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+                        f"fps={fps:.12f},"
+                        f"tpad=stop_mode=clone:stop_duration="
+                        f"{duration + 1 / fps:.9f},"
+                        f"trim=end_frame={frame_count},"
+                        f"setpts=PTS-STARTPTS[{label}]"
+                    )
             else:
                 filters.append(
                     f"color=c=black:s={width}x{height}:r={fps:.12f}:"
@@ -3213,8 +3415,14 @@ class ReconstructionEngine:
         filters.append(
             "".join(labels) +
             f"concat=n={len(labels)}:v=1:a=0,"
+            # Some hardware encoders accept a successful graph even when an
+            # empty final trim branch contributes no frames.  Complete the
+            # target clock with black before applying the authoritative frame
+            # cap so a Restoration can never silently end early.
+            f"tpad=stop_mode=add:stop_duration="
+            f"{total_output_frames / fps + 1 / fps:.9f}:color=black,"
             f"trim=end_frame={total_output_frames},"
-            "setpts=PTS-STARTPTS[vout]")
+            f"setpts=PTS-STARTPTS+{video_delay:.9f}/TB[vout]")
         filter_script.write_text(";".join(filters), encoding="utf-8")
         command_base = [
             ffmpeg_path(), "-y", "-v", "error",
@@ -3223,7 +3431,12 @@ class ReconstructionEngine:
             # Two graph workers retain useful parallelism while bounding RAM
             # and preventing the desktop from becoming unresponsive.
             "-filter_complex_threads", "2", "-i", self.source,
-            "-i", str(reference), "-filter_complex_script", str(filter_script),
+            # Normalize copied target audio to zero explicitly, then place the
+            # reconstructed first video frame at the target's original
+            # audio-to-video offset.
+            "-itsoffset", f"{-float(reference_timing.audio_start):.9f}",
+            "-i", str(reference),
+            "-filter_complex_script", str(filter_script),
             "-map", "[vout]",
         ]
         if reference_timing.has_audio:
@@ -3235,6 +3448,10 @@ class ReconstructionEngine:
         def run_export(codec_options):
             command = [
                 *command_base, *codec_options, "-pix_fmt", "yuv420p",
+                # The filter already emits a CFR grid. Passthrough preserves
+                # the target's initial audio/video offset without duplicating
+                # a synthetic video frame at timestamp zero.
+                "-fps_mode", "passthrough",
                 "-movflags", "+faststart",
                 "-progress", "pipe:1", "-nostats", str(temporary),
             ]
@@ -3297,7 +3514,12 @@ class ReconstructionEngine:
                 if return_code is None:
                     return None
                 if return_code == 0 and temporary.is_file() and temporary.stat().st_size:
-                    break
+                    rendered_frames = _probe_video_packet_count(temporary)
+                    if rendered_frames == total_output_frames:
+                        break
+                    output_lines.append(
+                        "Restoration frame validation failed: expected "
+                        f"{total_output_frames}, rendered {rendered_frames}.")
                 failures.append("\n".join(output_lines).strip())
                 if attempt_index + 1 < len(attempts) and self.progress_cb:
                     self.progress_cb({
@@ -3327,19 +3549,24 @@ class ReconstructionEngine:
                 pass
 
     def export_comparison_proxy(self, reference, output):
-        """Create a small, silent proxy while preserving media timestamps."""
+        """Create a small comparison proxy normalized to the target clock."""
         destination = Path(output).resolve()
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = destination.with_name(
             f".{destination.stem}.{hashlib.sha256(os.urandom(16)).hexdigest()[:12]}.part.mp4")
+        timing = probe_video_timing(reference)
+        video_delay = max(
+            0.0, float(timing.video_start) - float(timing.audio_start))
         command = [
             ffmpeg_path(), "-y", "-v", "error", "-i", str(reference),
             "-map", "0:v:0", "-map", "0:a?", "-sn", "-dn",
             "-vf", ("scale=640:360:force_original_aspect_ratio=decrease:"
-                    "force_divisible_by=2"),
+                    "force_divisible_by=2,"
+                    f"setpts=PTS-STARTPTS+{video_delay:.9f}/TB"),
             "-fps_mode", "passthrough", "-c:v", "libx264",
             "-preset", "veryfast", "-crf", "24", "-g", "24",
-            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+            "-pix_fmt", "yuv420p", "-af", "asetpts=PTS-STARTPTS",
+            "-c:a", "aac", "-b:a", "128k",
             "-movflags", "+faststart",
             str(temporary),
         ]

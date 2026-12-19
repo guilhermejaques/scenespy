@@ -194,8 +194,15 @@ class AudioReconstructionEngine:
         self.cache_dir = Path(cache_dir).resolve() if cache_dir else None
         self.stop_cb = stop_cb
         self.progress_cb = progress_cb
+        # Track matching and localized segment alignment happen in the same
+        # task. Retain their compact fingerprints so the second stage never
+        # decodes long audio tracks again.
+        self._fingerprint_memory = {}
 
     def fingerprint(self, path, track, use_cache=False):
+        memory_key = (str(Path(path).resolve()), int(track.stream_index))
+        if memory_key in self._fingerprint_memory:
+            return self._fingerprint_memory[memory_key]
         cache = None
         if use_cache and self.cache_dir:
             cache = self.cache_dir / (
@@ -204,7 +211,9 @@ class AudioReconstructionEngine:
                 try:
                     payload = np.load(cache, allow_pickle=False)
                     if int(payload["version"]) == FINGERPRINT_VERSION:
-                        return payload["times"], payload["features"]
+                        result = payload["times"], payload["features"]
+                        self._fingerprint_memory[memory_key] = result
+                        return result
                 except Exception:
                     pass
         times, features = stream_fingerprints(
@@ -215,7 +224,9 @@ class AudioReconstructionEngine:
             np.savez_compressed(temporary, version=FINGERPRINT_VERSION,
                                 times=times, features=features)
             os.replace(temporary, cache)
-        return times, features
+        result = times, features
+        self._fingerprint_memory[memory_key] = result
+        return result
 
     @staticmethod
     def compare_tracks(source_times, source_features,
@@ -265,6 +276,129 @@ class AudioReconstructionEngine:
                     candidates,
                     key=lambda item: (item.coverage, item.similarity)))
         return results
+
+    @staticmethod
+    def align_segment(source_times, source_features,
+                      reference_times, reference_features, segment,
+                      radius_seconds=.5):
+        """Conservatively refine one visual mapping with localized audio.
+
+        Audio may shift an already matched source interval and add a small
+        confidence bonus. It can neither create a visual match nor reduce one
+        when an edit replaced its soundtrack.
+        """
+        baseline = AudioReconstructionEngine.score_segment(
+            source_times, source_features,
+            reference_times, reference_features, segment)
+        if (not segment.matched or baseline.windows < 3 or
+                not len(source_times) or not len(reference_times)):
+            return segment, baseline, 0.0
+        hop = HOP_SAMPLES / FINGERPRINT_RATE
+        maximum = max(hop, float(radius_seconds))
+        shifts = np.arange(-maximum, maximum + hop * .5, hop)
+        candidates = []
+        source_limit = float(source_times[-1]) + WINDOW_SAMPLES / FINGERPRINT_RATE
+        for raw_shift in shifts:
+            shift = float(raw_shift)
+            if (float(segment.source_start) + shift < 0 or
+                    float(segment.source_end) + shift > source_limit):
+                continue
+            shifted = type(segment)(
+                segment.reference_start, segment.reference_end,
+                segment.source_start + shift, segment.source_end + shift,
+                segment.confidence, segment.matched, segment.mirrored)
+            evidence = AudioReconstructionEngine.score_segment(
+                source_times, source_features,
+                reference_times, reference_features, shifted)
+            candidates.append((evidence.coverage, evidence.similarity,
+                               -abs(shift), shift, evidence, shifted))
+        if not candidates:
+            return segment, baseline, 0.0
+        _coverage, _similarity, _distance, shift, evidence, shifted = max(
+            candidates, key=lambda item: item[:3])
+        coverage_gain = evidence.coverage - baseline.coverage
+        similarity_gain = evidence.similarity - baseline.similarity
+        trustworthy_shift = bool(
+            evidence.windows >= 3 and
+            evidence.similarity >= .82 and evidence.coverage >= .50 and
+            (abs(shift) < hop * .5 or
+             (float(segment.confidence) < .90 and
+              abs(shift) < maximum - hop * .25)) and
+            (abs(shift) < hop * .5 or
+             coverage_gain >= .12 or similarity_gain >= .06))
+        chosen = shifted if trustworthy_shift else segment
+        chosen_evidence = evidence if trustworthy_shift else baseline
+        applied_shift = shift if trustworthy_shift else 0.0
+        bonus = 0.0
+        if chosen_evidence.classification == "related":
+            bonus = min(.04, .015 + .025 * chosen_evidence.coverage)
+        elif chosen_evidence.classification == "partial":
+            bonus = min(.015, .006 + .012 * chosen_evidence.coverage)
+        if bonus:
+            chosen = type(segment)(
+                chosen.reference_start, chosen.reference_end,
+                chosen.source_start, chosen.source_end,
+                min(1.0, float(chosen.confidence) + bonus),
+                chosen.matched, chosen.mirrored)
+        return chosen, chosen_evidence, applied_shift
+
+    def refine_visual_segments(self, reference, segments, track_matches):
+        """Fuse the strongest safe localized audio evidence into segments."""
+        items = list(segments)
+        if not items or not track_matches:
+            return items, []
+        source_tracks = {item.stream_index: item
+                         for item in probe_audio_tracks(self.source)}
+        reference_tracks = {item.stream_index: item
+                            for item in probe_audio_tracks(reference)}
+        track_data = []
+        for match in track_matches:
+            source_track = source_tracks.get(int(match.source_stream))
+            reference_track = reference_tracks.get(int(match.reference_stream))
+            if source_track is None or reference_track is None:
+                continue
+            source_times, source_features = self.fingerprint(
+                self.source, source_track, use_cache=True)
+            reference_times, reference_features = self.fingerprint(
+                reference, reference_track, use_cache=False)
+            if len(source_features) and len(reference_features):
+                track_data.append((
+                    match, source_times, source_features,
+                    reference_times, reference_features))
+        if not track_data:
+            return items, []
+        refined, audit = [], []
+        for index, segment in enumerate(items):
+            if self.stop_cb and self.stop_cb():
+                return items, []
+            candidates = []
+            for match, source_times, source_features, reference_times, reference_features in track_data:
+                aligned, evidence, shift = self.align_segment(
+                    source_times, source_features,
+                    reference_times, reference_features, segment)
+                candidates.append((
+                    evidence.coverage, evidence.similarity,
+                    float(match.coverage), aligned, evidence, shift, match))
+            best = max(candidates, key=lambda item: item[:3])
+            _coverage, _similarity, _track_coverage, aligned, evidence, shift, match = best
+            refined.append(aligned)
+            audit.append({
+                "segment": index + 1,
+                "reference_start": float(segment.reference_start),
+                "reference_end": float(segment.reference_end),
+                "classification": evidence.classification,
+                "similarity": float(evidence.similarity),
+                "coverage": float(evidence.coverage),
+                "windows": int(evidence.windows),
+                "source_adjustment_seconds": float(shift),
+                "reference_stream": int(match.reference_stream),
+                "source_stream": int(match.source_stream),
+            })
+            if self.progress_cb:
+                self.progress_cb({
+                    "stage": "audio_alignment", "current": index + 1,
+                    "total": len(items)})
+        return refined, audit
 
     @staticmethod
     def score_segment(source_times, source_features,
