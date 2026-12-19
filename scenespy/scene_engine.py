@@ -999,12 +999,24 @@ class SceneEngine:
             self.video, candidates, fps, total_frames, stop_cb=lambda: self._stop)
         if self._stop:
             return []
+        candidates = _add_optional_ai_transition_scores(
+            self.video, candidates, fps, total_frames,
+            acceleration=self.cfg.get("ENCODER", "cpu"),
+            stop_cb=lambda: self._stop)
+        if self._stop:
+            return []
         self._publish_preview_boundaries(
             (candidate["frame"] for candidate in candidates),
             total_frames, fps=fps)
         self._log_detection_stage("candidate_context")
         self._write_analysis_status("checking context", 0.82)
         candidates, rejected = self._classify_candidates(candidates, fps, total_frames, profile, min_dur)
+        # Auxiliary evidence is an implementation detail, not a project,
+        # timeline or export schema change.
+        for candidate in candidates + rejected:
+            for key in tuple(candidate):
+                if key.startswith("ai_"):
+                    candidate.pop(key, None)
         self._publish_preview_boundaries(
             (candidate["frame"] for candidate in candidates),
             total_frames, fps=fps)
@@ -1084,6 +1096,13 @@ class SceneEngine:
                 score -= min(0.38, camera_explained * 0.45)
             if cand.get("source") == "fade":
                 score += 0.08
+
+            # Optional semantic evidence is intentionally weak and can never
+            # veto an established hard cut.  It mainly distinguishes a real
+            # context change from zoom/effect/motion inside one continuous shot.
+            if "hard_cut" not in merged_types and cand.get("ai_auxiliary_used"):
+                hint = float(cand.get("ai_transition_hint", 0.0))
+                score += max(-0.07, min(0.07, hint * 0.07))
 
             prev_frame = int(sorted_candidates[idx - 1]["frame"]) if idx > 0 else 0
             next_frame = int(sorted_candidates[idx + 1]["frame"]) if idx + 1 < len(sorted_candidates) else total_frames

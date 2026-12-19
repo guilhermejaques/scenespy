@@ -100,7 +100,7 @@ cat > "$WORK/distribution.xml" <<DISTRIBUTION
   <choice id="core" title="Scenespy" description="Required application and video runtime" visible="false" start_selected="true">
     <pkg-ref id="com.scenespy.app.core"/>
   </choice>
-  <choice id="ai" title="AI face detection features" description="Optional and selected by default; downloads up to 6 GB. It can also be installed later from inside Scenespy." start_selected="true">
+  <choice id="ai" title="AI Pack (recommended)" description="Required for Detect Faces and Find Faces and used as an optional accuracy assistant by other analyses. Selected by default; downloads up to 6 GB and can be installed later from Scenespy." start_selected="true">
     <pkg-ref id="com.scenespy.app.ai"/>
   </choice>
   <pkg-ref id="com.scenespy.app.core" version="${VERSION}" auth="Root">ScenespyCore.pkg</pkg-ref>

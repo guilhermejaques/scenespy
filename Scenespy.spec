@@ -22,6 +22,7 @@ else:
 datas = [
     (str(root / "scenespy" / "assets"), "scenespy/assets"),
     (str(root / "models"), "models"),
+    (str(root / "LICENSE"), "."),
 ]
 binaries = []
 hiddenimports = [
@@ -68,6 +69,14 @@ a = Analysis(
         "torchaudio",
         "ultralytics",
         "mediapipe",
+        "transformers",
+        "huggingface_hub",
+        "tokenizers",
+        "safetensors",
+        "jax",
+        "jaxlib",
+        "onnxruntime",
+        "silero_vad",
     ],
     noarchive=False,
     optimize=0,

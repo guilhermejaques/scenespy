@@ -397,3 +397,19 @@ Use Python 3.11 or 3.12. Other Python versions may not have compatible wheels fo
 ### Both `opencv-python` and `opencv-contrib-python` are installed
 
 The app declares `opencv-contrib-python` because MediaPipe depends on it. Ultralytics may also install `opencv-python`. If `python -m pip check` does not report conflicts and the app opens normally, no mandatory action is required.
+
+## License
+
+Copyright (C) 2025-2026 Guilherme J.
+
+The current Scenespy source code and distributions built from it are licensed
+under the [GNU Affero General Public License version 3](LICENSE). The complete
+corresponding source for official releases is available in this repository,
+including the release tags and build scripts.
+
+Scenespy versions published before this licensing transition remain governed
+by the license included with each respective release and source snapshot. This
+change does not revoke rights already granted for those versions.
+
+Bundled and optional third-party components remain governed by their own
+licenses and notices.

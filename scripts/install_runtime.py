@@ -58,8 +58,11 @@ AI_PACK_PACKAGES = [
     "tokenizers==0.22.2",
     "safetensors==0.8.0",
     "click==8.2.1",
+    "onnxruntime==1.19.2",
+    "silero-vad==6.2.3",
 ]
 SEMANTIC_MODEL_ID = "wkcn/TinyCLIP-ViT-8M-16-Text-3M-YFCC15M"
+DINO_MODEL_ID = "facebook/dinov2-small"
 POSE_SEMANTIC_MODEL_URL = (
     "https://github.com/ultralytics/assets/releases/download/"
     "v8.4.0/yolo11n-pose.pt")
@@ -303,6 +306,8 @@ def ai_pack_packages():
             "tokenizers==0.22.2",
             "safetensors==0.8.0",
             "click==8.2.1",
+            "onnxruntime==1.19.2",
+            "silero-vad==6.2.3",
         ]
     return AI_PACK_PACKAGES
 
@@ -318,9 +323,62 @@ def ensure_semantic_model(py, pack_dir):
     target.mkdir(parents=True, exist_ok=True)
     code = (
         "from huggingface_hub import snapshot_download; import sys; "
-        f"snapshot_download({SEMANTIC_MODEL_ID!r}, local_dir=sys.argv[1])"
+        f"snapshot_download({SEMANTIC_MODEL_ID!r}, local_dir=sys.argv[1], "
+        "allow_patterns=['config.json','preprocessor_config.json',"
+        "'model.safetensors'])"
     )
     print("Installing semantic scene model.")
+    run([py, "-c", code, target])
+
+
+def verify_visual_models(py, pack_dir):
+    """Load every visual checkpoint once so broken installs fail early."""
+    semantic = pack_dir / "models" / "tinyclip-8m16"
+    dino = pack_dir / "models" / "dinov2-small"
+    code = r"""
+import gc
+import sys
+from transformers import CLIPVisionModelWithProjection, Dinov2Model
+
+semantic, dino = sys.argv[1:3]
+model = CLIPVisionModelWithProjection.from_pretrained(
+    semantic, local_files_only=True)
+del model
+gc.collect()
+model = Dinov2Model.from_pretrained(dino, local_files_only=True)
+del model
+gc.collect()
+print("Verified TinyCLIP and DINOv2 checkpoints")
+"""
+    run([py, "-c", code, semantic, dino])
+
+
+def remove_redundant_model_files(pack_dir):
+    """Discard a legacy duplicate only after model validation succeeded."""
+    root = pack_dir / "models" / "tinyclip-8m16"
+    safe_weights = root / "model.safetensors"
+    legacy_weights = root / "pytorch_model.bin"
+    if safe_weights.is_file() and legacy_weights.is_file():
+        legacy_weights.unlink()
+        print(f"Removed redundant TinyCLIP checkpoint: {legacy_weights}")
+
+
+def ensure_dino_model(py, pack_dir):
+    """Install the compact object/shape backbone for offline analysis."""
+    target = pack_dir / "models" / "dinov2-small"
+    if ((target / "config.json").is_file() and
+            (any(target.glob("model*.safetensors")) or
+             any(target.glob("pytorch_model*.bin")))):
+        print(f"DINOv2 object model is already installed: {target}")
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    code = (
+        "from huggingface_hub import snapshot_download; import sys; "
+        f"snapshot_download({DINO_MODEL_ID!r}, local_dir=sys.argv[1], "
+        "allow_patterns=['config.json','preprocessor_config.json',"
+        "'model.safetensors'])"
+    )
+    print("Installing DINOv2 object and shape model.")
     run([py, "-c", code, target])
 
 
@@ -445,9 +503,17 @@ def ensure_ai_pack(torch_mode):
         run([py, "-m", "pip", "install", "--no-cache-dir", "-c", constraints, *ai_pack_packages()])
 
     ensure_semantic_model(py, pack_dir)
+    ensure_dino_model(py, pack_dir)
     ensure_pose_semantic_model(pack_dir)
+    verify_visual_models(py, pack_dir)
+    remove_redundant_model_files(pack_dir)
 
-    imports = "import torch, torchvision, ultralytics, transformers; "
+    imports = (
+        "import torch, torchvision, ultralytics, transformers, onnxruntime, silero_vad; "
+        "from silero_vad import load_silero_vad; "
+        "vad = load_silero_vad(onnx=True); "
+        "vad.reset_states(); "
+    )
     if mediapipe_supported():
         imports += "import mediapipe; "
     else:

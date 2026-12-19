@@ -15,3 +15,8 @@ tokenizers==0.22.2
 safetensors==0.8.0
 # SceneDetect's CLI currently requires Click below 8.3.
 click==8.2.1
+# Optional speech-aware refinement for Audio Detection. ONNX Runtime 1.19.2
+# provides CPython 3.11 wheels for Windows, Linux x64/ARM64, and universal
+# macOS 11+ (Intel and Apple Silicon).
+onnxruntime==1.19.2
+silero-vad==6.2.3

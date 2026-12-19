@@ -57,16 +57,20 @@ chmod +x "$TARGET/uninstall.sh"
 echo "Scenespy installed in $TARGET"
 echo "Launch it from the application menu or run: scenespy"
 echo "Downloading and installing Scenespy runtime components..."
-INSTALL_AI="${SCENESPY_INSTALL_AI:-no}"
+INSTALL_AI="${SCENESPY_INSTALL_AI:-yes}"
 if [[ -t 0 ]]; then
-  read -r -p "Install optional AI face detection now (up to 6 GB)? [y/N] " ANSWER
-  case "${ANSWER:-n}" in
+  read -r -p "Install the recommended AI Pack (required for face modes; improves other analyses; up to 6 GB)? [Y/n] " ANSWER
+  case "${ANSWER:-y}" in
     y|Y|yes|YES|Yes) INSTALL_AI="yes" ;;
     *) INSTALL_AI="no" ;;
   esac
 fi
 if [[ "$INSTALL_AI" == "yes" ]]; then
-  TORCH_MODE=auto "$TARGET/install_runtime.sh"
+  if ! TORCH_MODE=auto "$TARGET/install_runtime.sh"; then
+    # AI is recommended but optional. A network/model failure must never make
+    # the already installed core application look corrupt or roll it back.
+    echo "Optional AI Pack setup did not complete; it can be retried safely from Detect Faces or Find Faces inside Scenespy." >&2
+  fi
 else
   TORCH_MODE=cpu SKIP_AI=1 "$TARGET/install_runtime.sh"
 fi

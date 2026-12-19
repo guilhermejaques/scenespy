@@ -776,4 +776,91 @@ def _add_candidate_context_scores(video_path, candidates, fps, total_frames, sto
     return out
 
 
+def _add_optional_ai_transition_scores(video_path, candidates, fps, total_frames,
+                                       acceleration="cpu", stop_cb=None):
+    """Add bounded semantic evidence without changing the base detector.
+
+    The optional model is deliberately consulted only for non-hard candidates.
+    Missing/incompatible AI packs, decode failures and inference failures are a
+    normal no-op so Scene Detection keeps exactly its established fallback.
+    """
+    if not candidates:
+        return []
+    try:
+        from .semantic_engine import SemanticEncoder, semantic_model_available
+        if not semantic_model_available():
+            return candidates
+    except Exception:
+        return candidates
+
+    eligible = []
+    for index, candidate in enumerate(candidates):
+        merged = set(candidate.get("merged_types", [candidate.get("type")]))
+        if candidate.get("type") != "hard_cut" and "hard_cut" not in merged:
+            eligible.append((index, candidate))
+    # Keep memory/time bounded on noisy sources.  Context scoring has already
+    # ranked the candidates, so prefer those closest to an actual decision.
+    if not eligible:
+        return candidates
+    eligible.sort(key=lambda item: abs(
+        float(item[1].get("confidence", 0.0)) - 0.5))
+    eligible = eligible[:192]
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return candidates
+    frames = []
+    decoded = []
+    offset = max(2, int(round(float(fps) * 0.32)))
+    try:
+        for index, candidate in eligible:
+            if stop_cb and stop_cb():
+                return candidates
+            boundary = int(candidate["frame"])
+            before = _read_frame_at(cap, max(0, boundary - offset))
+            after = _read_frame_at(cap, min(total_frames - 1, boundary + offset))
+            if before is None or after is None:
+                continue
+            decoded.append(index)
+            frames.extend((before, after))
+    finally:
+        cap.release()
+    if len(decoded) < 4:
+        return candidates
+
+    try:
+        with SemanticEncoder(acceleration=acceleration) as encoder:
+            vectors = encoder.encode(frames, stop_cb=stop_cb)
+    except Exception:
+        return candidates
+    if len(vectors) != len(frames) or (stop_cb and stop_cb()):
+        return candidates
+
+    changes = []
+    for position in range(len(decoded)):
+        left = vectors[position * 2]
+        right = vectors[position * 2 + 1]
+        changes.append(float(np.clip(1.0 - np.dot(left, right), 0.0, 2.0)))
+    order = np.argsort(np.argsort(np.asarray(changes, dtype=np.float32)))
+    denominator = max(1, len(changes) - 1)
+    change_values = np.asarray(changes, dtype=np.float32)
+    median = float(np.median(change_values))
+    mad = float(np.median(np.abs(change_values - median)))
+    # The small absolute floor prevents a nearly uniform video from creating
+    # strong hints merely because one tiny value ranks above another.
+    robust_scale = 1.4826 * mad + 0.01
+    enriched = [dict(candidate) for candidate in candidates]
+    for position, candidate_index in enumerate(decoded):
+        percentile = float(order[position]) / denominator
+        standardized = (changes[position] - median) / robust_scale
+        hint = float(np.tanh(standardized / 1.5))
+        if 0.18 < percentile < 0.82:
+            hint *= 0.35
+        enriched[candidate_index]["ai_transition_change"] = round(changes[position], 6)
+        enriched[candidate_index]["ai_transition_percentile"] = round(percentile, 6)
+        enriched[candidate_index]["ai_transition_hint"] = round(hint, 6)
+        enriched[candidate_index]["ai_auxiliary_used"] = True
+    return enriched
+
+
 __all__ = [name for name in globals() if not name.startswith("__")]

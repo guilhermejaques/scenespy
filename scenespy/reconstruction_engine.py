@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import base64
 import shutil
 import subprocess
 import time
@@ -23,8 +24,10 @@ import cv2
 import numpy as np
 
 from . import shared as runtime_shared
-from .semantic_engine import (SEMANTIC_MODEL_VERSION, PoseSemanticEncoder,
-                              SemanticEncoder, pose_semantic_model_available,
+from .semantic_engine import (DinoVisualEncoder, SEMANTIC_MODEL_VERSION,
+                              PoseSemanticEncoder, SemanticEncoder,
+                              dino_model_available,
+                              pose_semantic_model_available,
                               semantic_model_available)
 from .shared import (CREATE_NO_WINDOW, external_process_env, ffmpeg_path,
                      ffprobe_path,
@@ -105,6 +108,128 @@ def _read_image(path):
     except (OSError, ValueError):
         pass
     return cv2.imread(filename, cv2.IMREAD_COLOR)
+
+
+def _normalized_path_key(path):
+    """Stable comparison key for persisted reference paths."""
+    try:
+        return os.path.normcase(os.path.abspath(os.path.normpath(
+            os.fspath(path))))
+    except (TypeError, ValueError):
+        return ""
+
+
+def _rasterize_reference_mask(mask_data, width, height):
+    """Replay normalized editor strokes into an 8-bit inclusion mask."""
+    width, height = max(1, int(width)), max(1, int(height))
+    result = np.zeros((height, width), dtype=np.uint8)
+    if not isinstance(mask_data, dict):
+        return result
+    short_side = max(1, min(width, height))
+    for stroke in mask_data.get("strokes") or []:
+        if not isinstance(stroke, dict):
+            continue
+        encoded_region = stroke.get("region_png")
+        if encoded_region:
+            try:
+                raw = base64.b64decode(str(encoded_region), validate=True)
+                region = cv2.imdecode(
+                    np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+                if region is not None and region.size:
+                    region = cv2.resize(
+                        region, (width, height), interpolation=cv2.INTER_NEAREST)
+                    if stroke.get("mode") == "erase":
+                        result[region >= 128] = 0
+                    else:
+                        result[region >= 128] = 255
+            except (ValueError, TypeError):
+                pass
+            continue
+        points = []
+        for value in stroke.get("points") or []:
+            if not isinstance(value, (list, tuple)) or len(value) < 2:
+                continue
+            try:
+                x = int(round(np.clip(float(value[0]), 0.0, 1.0) *
+                              (width - 1)))
+                y = int(round(np.clip(float(value[1]), 0.0, 1.0) *
+                              (height - 1)))
+            except (TypeError, ValueError):
+                continue
+            points.append((x, y))
+        if not points:
+            continue
+        try:
+            radius = float(stroke.get("radius") or .035)
+        except (TypeError, ValueError):
+            radius = .035
+        thickness = max(2, int(round(
+            np.clip(radius, .002, .25) * short_side * 2.0)))
+        color = 0 if stroke.get("mode") == "erase" else 255
+        cv2.circle(result, points[0], max(1, thickness // 2), color, -1,
+                   lineType=cv2.LINE_AA)
+        for first, second in zip(points, points[1:]):
+            cv2.line(result, first, second, color, thickness,
+                     lineType=cv2.LINE_AA)
+    return result
+
+
+def _masked_reference_view(frame, mask_data, padding_ratio=.18,
+                           background_strength=.38):
+    """Return a context-preserving crop that emphasizes the painted area."""
+    if frame is None or not getattr(frame, "size", 0):
+        return None
+    height, width = frame.shape[:2]
+    mask = _rasterize_reference_mask(mask_data, width, height)
+    ys, xs = np.nonzero(mask >= 32)
+    if not len(xs):
+        return None
+    padding = max(6, int(round(max(
+        int(xs.max()) - int(xs.min()) + 1,
+        int(ys.max()) - int(ys.min()) + 1) * max(
+            .02, min(.75, float(padding_ratio))))))
+    x0 = max(0, int(xs.min()) - padding)
+    x1 = min(width, int(xs.max()) + padding + 1)
+    y0 = max(0, int(ys.min()) - padding)
+    y1 = min(height, int(ys.max()) + padding + 1)
+    crop = frame[y0:y1, x0:x1].copy()
+    crop_mask = mask[y0:y1, x0:x1]
+    if not crop.size:
+        return None
+    background = cv2.GaussianBlur(crop, (0, 0), sigmaX=7.0, sigmaY=7.0)
+    background = np.clip(background.astype(np.float32) * max(
+        .10, min(.80, float(background_strength))),
+                         0, 255).astype(np.uint8)
+    alpha = cv2.GaussianBlur(crop_mask, (0, 0), sigmaX=1.25)
+    alpha = (alpha.astype(np.float32) / 255.0)[..., None]
+    return np.clip(crop.astype(np.float32) * alpha +
+                   background.astype(np.float32) * (1.0 - alpha),
+                   0, 255).astype(np.uint8)
+
+
+def _masked_reference_views(frame, mask_data):
+    """Build tight, balanced and contextual views of one painted object."""
+    views = []
+    for padding, background in ((.07, .24), (.18, .38), (.40, .52)):
+        view = _masked_reference_view(
+            frame, mask_data, padding_ratio=padding,
+            background_strength=background)
+        if view is not None:
+            views.append(view)
+    return views
+
+
+def _video_frame_at(path, seconds):
+    """Decode one reference-video frame for a persisted mask."""
+    capture = cv2.VideoCapture(os.fspath(path))
+    try:
+        if not capture.isOpened():
+            return None
+        capture.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(seconds)) * 1000.0)
+        ok, frame = capture.read()
+        return frame if ok and frame is not None else None
+    finally:
+        capture.release()
 
 
 def probe_video_timing(path):
@@ -316,6 +441,38 @@ def _pairwise_descriptor_scores(reference, source):
         np.float32)
 
 
+def _dino_pairwise_scores(reference, source, chunk_size=32):
+    """Compare DINO global meaning and translation-tolerant local parts."""
+    reference = np.asarray(reference, dtype=np.float32)
+    source = np.asarray(source, dtype=np.float32)
+    if (reference.ndim != 3 or source.ndim != 3 or
+            not len(reference) or not len(source)):
+        return np.empty((len(reference), len(source)), dtype=np.float32)
+    result = np.empty((len(reference), len(source)), dtype=np.float32)
+    local_reference = reference[:, 1:]
+    for start in range(0, len(source), max(1, int(chunk_size))):
+        end = min(len(source), start + max(1, int(chunk_size)))
+        chunk = source[start:end]
+        global_score = reference[:, 0] @ chunk[:, 0].T
+        local = np.einsum(
+            "rvd,csd->rcvs", local_reference, chunk[:, 1:],
+            optimize=True)
+        # A few strongly corresponding parts are more robust to occlusion
+        # than averaging every background region. Mutual coverage prevents a
+        # single generic patch from manufacturing a high match.
+        forward = np.max(local, axis=3)
+        reverse = np.max(local, axis=2)
+        forward_count = min(3, forward.shape[2])
+        reverse_count = min(3, reverse.shape[2])
+        forward_top = np.partition(
+            forward, -forward_count, axis=2)[:, :, -forward_count:].mean(2)
+        reverse_top = np.partition(
+            reverse, -reverse_count, axis=2)[:, :, -reverse_count:].mean(2)
+        result[:, start:end] = (
+            .30 * global_score + .35 * forward_top + .35 * reverse_top)
+    return result
+
+
 def _confirmed_boundary_index(scores, entering, threshold=.78,
                               confirmation_frames=3):
     values = np.asarray(scores, dtype=np.float32)
@@ -491,10 +648,88 @@ def _semantic_reference_consensus(group_scores):
     return support, np.sum(support, axis=0).astype(np.int16), required
 
 
+def _sustained_similarity_bounds(values, core_start, core_end, threshold,
+                                 confirmation=3):
+    """Expand a core until similarity stays below ``threshold``."""
+    values = np.asarray(values, dtype=np.float32)
+    if not len(values):
+        return 0, 0
+    core_start = max(0, min(int(core_start), len(values) - 1))
+    core_end = max(core_start, min(int(core_end), len(values) - 1))
+    confirmation = max(1, int(confirmation))
+
+    right = len(values) - 1
+    low_start = None
+    low_count = 0
+    for index in range(core_end + 1, len(values)):
+        if float(values[index]) < float(threshold):
+            if low_start is None:
+                low_start = index
+            low_count += 1
+            if low_count >= confirmation:
+                right = max(core_end, low_start - 1)
+                break
+        else:
+            low_start = None
+            low_count = 0
+
+    left = 0
+    low_end = None
+    low_count = 0
+    for index in range(core_start - 1, -1, -1):
+        if float(values[index]) < float(threshold):
+            if low_end is None:
+                low_end = index
+            low_count += 1
+            if low_count >= confirmation:
+                left = min(core_start, low_end + 1)
+                break
+        else:
+            low_end = None
+            low_count = 0
+    if low_count and low_count < confirmation:
+        # The file boundary is itself confirmation that a low-confidence
+        # prefix cannot belong to the core; do not absorb title/black frames
+        # merely because fewer than ``confirmation`` samples precede it.
+        left = min(core_start, low_count)
+    return left, right
+
+
+def _strong_score_valley(values, minimum_gap=.025):
+    """Return a natural low/high split only when a real score valley exists."""
+    ordered = np.sort(np.asarray(values, dtype=np.float32))
+    if len(ordered) < 8:
+        return None
+    gaps = np.diff(ordered)
+    # Avoid treating one extreme high value as a population. A small low
+    # outlier group (black/title frames) is valid and intentionally retained.
+    low = max(1, int(np.floor(len(ordered) * .03)))
+    high = min(len(gaps), int(np.ceil(len(ordered) * .80)))
+    if high <= low:
+        return None
+    local = gaps[low:high]
+    position = low + int(np.argmax(local))
+    gap = float(gaps[position])
+    if gap < float(minimum_gap):
+        return None
+    return float((ordered[position] + ordered[position + 1]) * .5)
+
+
+def _informative_reference_frame(frame):
+    """Reject empty/title frames which are dangerous max-pool positives."""
+    if frame is None or not getattr(frame, "size", 0):
+        return False
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    mean = float(np.mean(gray))
+    deviation = float(np.std(gray))
+    return 8.0 < mean < 247.0 and deviation >= 10.0
+
+
 class ReconstructionEngine:
     def __init__(self, source, sample_interval=1.0, cache_dir=None,
                  stop_cb=None, progress_cb=None, preview_cb=None,
-                 preview_size=None, acceleration="cpu"):
+                 preview_size=None, acceleration="cpu",
+                 enable_ai_assist=True):
         self.source = str(Path(source).resolve())
         self.sample_interval = max(0.1, float(sample_interval))
         self.cache_dir = Path(cache_dir).resolve() if cache_dir else None
@@ -503,6 +738,7 @@ class ReconstructionEngine:
         self.preview_cb = preview_cb
         self.preview_size = tuple(preview_size or (SAMPLE_WIDTH, SAMPLE_HEIGHT))
         self.acceleration = str(acceleration or "cpu")
+        self.enable_ai_assist = bool(enable_ai_assist)
         self.source_times = np.empty(0, dtype=np.float64)
         self.source_descriptors = np.empty((0, 0), dtype=np.float32)
 
@@ -550,8 +786,10 @@ class ReconstructionEngine:
         frames = []
         chunks = []
         processed = 0
-        for _seconds, frame in _sample_frames(
+        for seconds, frame in _sample_frames(
                 self.source, self.sample_interval, self.stop_cb, 320, 180):
+            if self.preview_cb:
+                self.preview_cb(frame, "source", seconds)
             frames.append(frame.copy())
             if len(frames) >= encoder.batch_size:
                 encoded = encoder.encode(frames, stop_cb=self.stop_cb)
@@ -617,7 +855,11 @@ class ReconstructionEngine:
             manager.downscale = 2
             manager.add_detector(ContentDetector(
                 threshold=27.0,
-                min_scene_len=max(1, int(round(2.0 * fps))),
+                # Search results often come from fast edits.  Two seconds
+                # can hide several real shots and let context padding cross
+                # into unrelated action.  Half a second still rejects flash
+                # noise while retaining normal short-form cuts.
+                min_scene_len=max(1, int(round(.5 * fps))),
                 luma_only=False,
                 weights=components(
                     delta_hue=.85, delta_sat=.85, delta_lum=1.0,
@@ -643,6 +885,221 @@ class ReconstructionEngine:
             # invalidate an otherwise verified semantic result.
             pass
         return start, end
+
+    def _scene_cut_times(self, timing):
+        """Detect full-source visual cuts with the Scene Detection profile."""
+        runtime = runtime_shared._ensure_scenedetect()
+        if runtime is None or (self.stop_cb and self.stop_cb()):
+            return []
+        open_video, SceneManager, ContentDetector, StatsManager, components = (
+            runtime)
+        try:
+            video = open_video(self.source)
+            fps = float(video.frame_rate or timing.fps)
+            manager = SceneManager(StatsManager())
+            manager.auto_downscale = False
+            manager.downscale = 2
+            manager.add_detector(ContentDetector(
+                threshold=27.0,
+                min_scene_len=max(1, int(round(.5 * fps))),
+                luma_only=False,
+                weights=components(
+                    delta_hue=.85, delta_sat=.85, delta_lum=1.0,
+                    delta_edges=1.15)))
+            manager.detect_scenes(video, show_progress=False)
+            return sorted(float(cut.get_seconds()) for cut in
+                          manager.get_cut_list(show_warning=False))
+        except Exception:
+            return []
+
+    @staticmethod
+    def _clamp_to_detected_shot(center, start, end, cut_times, duration):
+        """Clamp a result to the single detected shot containing its peak."""
+        center = max(0.0, min(float(duration), float(center)))
+        start = max(0.0, min(center, float(start)))
+        end = min(float(duration), max(center, float(end)))
+        if not cut_times:
+            return start, end
+        left = max((cut for cut in cut_times if cut <= center), default=0.0)
+        right = min((cut for cut in cut_times if cut > center),
+                    default=float(duration))
+        bounded_start = max(start, float(left))
+        bounded_end = min(end, float(right))
+        return ((bounded_start, bounded_end)
+                if bounded_end > bounded_start else (start, end))
+
+    def _same_export_context(self, previous, current, semantic_source,
+                             cut_times):
+        """Decide whether neighboring hits belong to one exportable scene.
+
+        A camera cut is only a shot boundary.  We bridge a short unmatched
+        shot when both hits express the same references and the video's own
+        semantic distribution says their surroundings remain coherent.
+        """
+        gap = float(current["start_seconds"] - previous["end_seconds"])
+        if gap <= 1.0 / 120.0:
+            return True
+        previous_duration = max(
+            0.0, float(previous["end_seconds"] -
+                       previous["start_seconds"]))
+        current_duration = max(
+            0.0, float(current["end_seconds"] -
+                       current["start_seconds"]))
+        maximum_gap = min(8.0, max(
+            1.5, .30 * (previous_duration + current_duration)))
+        if gap > maximum_gap:
+            return False
+        previous_refs = set(previous.get("reference_files") or [])
+        current_refs = set(current.get("reference_files") or [])
+        if previous_refs and current_refs and not (
+                previous_refs & current_refs):
+            return False
+        crossed_cuts = sum(
+            previous["end_seconds"] < cut < current["start_seconds"]
+            for cut in (cut_times or []))
+        if crossed_cuts > 2:
+            return False
+        if not len(self.source_times):
+            return False
+        previous_index = int(np.argmin(np.abs(
+            self.source_times - float(previous["peak_seconds"]))))
+        current_index = int(np.argmin(np.abs(
+            self.source_times - float(current["peak_seconds"]))))
+        if (semantic_source is not None and
+                len(semantic_source) == len(self.source_times)):
+            first = semantic_source[previous_index].astype(np.float32)
+            second = semantic_source[current_index].astype(np.float32)
+            first /= max(float(np.linalg.norm(first)), 1e-9)
+            second /= max(float(np.linalg.norm(second)), 1e-9)
+            peak_similarity = float(first @ second)
+            source_to_first = semantic_source @ first
+            peak_floor = max(.72, float(np.percentile(
+                source_to_first, 82.0)))
+            if peak_similarity < peak_floor:
+                return False
+            bridge = np.flatnonzero(
+                (self.source_times >= previous["end_seconds"]) &
+                (self.source_times <= current["start_seconds"]))
+            if not len(bridge):
+                return True
+            centroid = first + second
+            centroid /= max(float(np.linalg.norm(centroid)), 1e-9)
+            all_context = semantic_source @ centroid
+            bridge_values = all_context[bridge]
+            # The intervening shot need not match the searched object, but it
+            # must remain more contextually related than an ordinary moment
+            # from elsewhere in this particular source.
+            bridge_floor = max(.64, float(np.percentile(
+                all_context, 58.0)))
+            return bool(float(np.median(bridge_values)) >= bridge_floor)
+        # AI-pack-free fallback is deliberately conservative: only one very
+        # short cut with strongly related structural appearance may merge.
+        if gap > 1.5 or crossed_cuts > 1:
+            return False
+        structural = _pairwise_descriptor_scores(
+            self.source_descriptors[previous_index:previous_index + 1],
+            self.source_descriptors[current_index:current_index + 1])
+        return bool(structural.size and float(structural[0, 0]) >= .84)
+
+    def _refine_local_semantic_context(
+            self, clusters, candidate_indexes, candidate_vectors,
+            semantic_source, timing):
+        """Refine sparse matches using the appearance of their local core."""
+        if (not clusters or semantic_source is None or
+                len(semantic_source) != len(self.source_times) or
+                not len(candidate_vectors)):
+            return clusters
+        vector_by_index = {
+            int(index): vector
+            for index, vector in zip(candidate_indexes, candidate_vectors)
+        }
+        windows = []
+        needed = set()
+        for cluster in clusters:
+            core_start, core_end = int(cluster[0]), int(cluster[-1])
+            duration = max(
+                self.sample_interval,
+                float(self.source_times[core_end] -
+                      self.source_times[core_start]))
+            extension = min(60.0, max(30.0, duration * .75))
+            low_time = max(0.0, float(self.source_times[core_start]) - extension)
+            high_time = min(
+                float(timing.duration),
+                float(self.source_times[core_end]) + extension)
+            window = np.flatnonzero(
+                (self.source_times >= low_time) &
+                (self.source_times <= high_time))
+            windows.append(window)
+            needed.update(int(index) for index in window)
+        if not needed:
+            return clusters
+
+        decoded_indexes = []
+        decoded_frames = []
+        capture = cv2.VideoCapture(self.source)
+        try:
+            for index in sorted(needed):
+                if self.stop_cb and self.stop_cb():
+                    return clusters
+                capture.set(
+                    cv2.CAP_PROP_POS_MSEC,
+                    float(self.source_times[index]) * 1000.0)
+                ok, frame = capture.read()
+                if ok and frame is not None:
+                    decoded_indexes.append(index)
+                    decoded_frames.append(frame)
+        finally:
+            capture.release()
+        if not decoded_frames:
+            return clusters
+        with PoseSemanticEncoder(self.acceleration) as encoder:
+            decoded_vectors = encoder.encode(decoded_frames, self.stop_cb)
+        if len(decoded_vectors) != len(decoded_indexes):
+            return clusters
+        decoded_by_index = {
+            index: vector
+            for index, vector in zip(decoded_indexes, decoded_vectors)
+        }
+
+        refined = []
+        for cluster, window in zip(clusters, windows):
+            available = np.asarray([
+                int(index) for index in window
+                if int(index) in decoded_by_index], dtype=np.int32)
+            core_vectors = [
+                vector_by_index[int(index)] for index in cluster
+                if int(index) in vector_by_index]
+            if len(available) < 3 or not core_vectors:
+                refined.append(cluster)
+                continue
+            pose_centroid = np.mean(core_vectors, axis=0)
+            pose_centroid /= max(float(np.linalg.norm(pose_centroid)), 1e-9)
+            core_low, core_high = int(cluster[0]), int(cluster[-1])
+            semantic_core = semantic_source[core_low:core_high + 1]
+            semantic_centroid = np.mean(semantic_core, axis=0)
+            semantic_centroid /= max(
+                float(np.linalg.norm(semantic_centroid)), 1e-9)
+            pose_values = np.stack([
+                decoded_by_index[int(index)] for index in available
+            ]) @ pose_centroid
+            semantic_values = semantic_source[available] @ semantic_centroid
+            local_values = .72 * pose_values + .28 * semantic_values
+            core_mask = ((available >= core_low) & (available <= core_high))
+            core_values = local_values[core_mask]
+            if len(core_values) < 3:
+                refined.append(cluster)
+                continue
+            median = float(np.median(core_values))
+            mad = float(np.median(np.abs(core_values - median)))
+            threshold = float(np.percentile(core_values, 25)) - max(
+                .010, 2.0 * 1.4826 * mad)
+            core_positions = np.flatnonzero(core_mask)
+            left, right = _sustained_similarity_bounds(
+                local_values, int(core_positions[0]), int(core_positions[-1]),
+                threshold, confirmation=3)
+            refined.append([
+                int(index) for index in available[left:right + 1]])
+        return refined
 
     def _source_poses(self, pose_model):
         """Load/build a compact pose index aligned with source_times."""
@@ -882,6 +1339,84 @@ class ReconstructionEngine:
         best_time = round(best_time * timing.fps) / timing.fps
         return VisualMatch(0.0, best_time, best_score), best_score >= confidence
 
+    def _rerank_image_candidates(self, queries, timing):
+        """Apply bounded DINO evidence to non-decisive image candidates."""
+        if (not self.enable_ai_assist or not dino_model_available() or
+                not queries or (self.stop_cb and self.stop_cb())):
+            return
+        eligible = []
+        for query in queries:
+            if not query["candidates"]:
+                continue
+            best = max(score for _seconds, score in query["candidates"])
+            # Exact numerical matches need no learned interpretation, while
+            # very weak rows contain no responsible shortlist to rerank.
+            if .55 <= best < .9975:
+                eligible.append(query)
+        if not eligible:
+            return
+
+        try:
+            with DinoVisualEncoder(self.acceleration) as encoder:
+                total = len(eligible)
+                for query_index, query in enumerate(eligible, 1):
+                    if self.stop_cb and self.stop_cb():
+                        return
+                    by_frame = {}
+                    for seconds, score in query["candidates"]:
+                        frame_number = max(0, min(
+                            timing.total_frames - 1,
+                            round(float(seconds) * timing.fps)))
+                        previous = by_frame.get(frame_number)
+                        if previous is None or score > previous[1]:
+                            by_frame[frame_number] = (
+                                frame_number / timing.fps, float(score))
+                    shortlist = sorted(
+                        by_frame.values(), key=lambda item: item[1],
+                        reverse=True)[:24]
+                    query_frame = _read_image(query["path"])
+                    source_frames = self._frames_at_times(
+                        self.source, [item[0] for item in shortlist],
+                        self.stop_cb)
+                    available = [
+                        item for item in shortlist
+                        if float(item[0]) in source_frames]
+                    if (query_frame is None or len(available) < 2):
+                        continue
+                    query_frame = cv2.resize(
+                        query_frame, (448, 252), interpolation=cv2.INTER_AREA)
+                    encoded = encoder.encode_views(
+                        [query_frame] + [source_frames[float(item[0])]
+                                         for item in available],
+                        stop_cb=self.stop_cb)
+                    if len(encoded) != len(available) + 1:
+                        return
+                    learned = _dino_pairwise_scores(
+                        encoded[:1], encoded[1:])[0]
+                    median = float(np.median(learned))
+                    fused_by_frame = {}
+                    for item, learned_score in zip(available, learned):
+                        frame_number = round(item[0] * timing.fps)
+                        fused_by_frame[frame_number] = (
+                            self._restoration_ai_fusion(
+                                item[1], learned_score, median))
+                    adjusted = []
+                    for seconds, score in query["candidates"]:
+                        frame_number = round(float(seconds) * timing.fps)
+                        adjusted.append((
+                            seconds,
+                            fused_by_frame.get(frame_number, float(score))))
+                    query["candidates"] = adjusted
+                    if self.progress_cb:
+                        self.progress_cb({
+                            "stage": "image_ai", "current": query_index,
+                            "total": total,
+                        })
+        except Exception:
+            # Find Image remains fully functional without the AI pack or when
+            # a model/runtime/device fails during this optional refinement.
+            return
+
     def find_images(self, images, confidence=.78, decisive=.94,
                     max_results=12):
         """Search several images while sharing the source index/full scan."""
@@ -968,6 +1503,10 @@ class ReconstructionEngine:
                 if self.stop_cb and self.stop_cb():
                     return []
 
+        self._rerank_image_candidates(queries, timing)
+        if self.stop_cb and self.stop_cb():
+            return []
+
         result = []
         # Neighboring frames are alternatives for one occurrence, not a row
         # of duplicate timeline results. Distinct matches remain separated.
@@ -1017,7 +1556,7 @@ class ReconstructionEngine:
         return result
 
     def find_similar_scenes(self, references, confidence=.72,
-                            maximum_results=80):
+                            maximum_results=80, masks=None):
         """Find temporal source regions supported by image/video references.
 
         Each input remains an independent evidence group.  A video contributes
@@ -1039,6 +1578,14 @@ class ReconstructionEngine:
                 interpolation=(cv2.INTER_AREA if scale < 1.0
                                else cv2.INTER_LINEAR))
 
+        masks_by_source = {}
+        for mask in masks or []:
+            if not isinstance(mask, dict) or not (mask.get("strokes") or []):
+                continue
+            key = _normalized_path_key(mask.get("source"))
+            if key:
+                masks_by_source.setdefault(key, []).append(mask)
+        has_reference_masks = bool(masks_by_source)
         groups = []
         pose_model = None
         # The AI path ends with a stronger multiperson composition encoder.
@@ -1062,6 +1609,10 @@ class ReconstructionEngine:
             descriptors = []
             poses = []
             neural_frames = []
+            dino_frames = []
+            masked_neural_frames = []
+            masked_dino_frames = []
+            reference_masks = masks_by_source.get(_normalized_path_key(path), [])
             if image is not None:
                 # Still references are cheap to normalize in all cardinal
                 # orientations. This handles phone metadata, screenshots and
@@ -1084,7 +1635,25 @@ class ReconstructionEngine:
                     # them as semantic positives dilutes the user's concept
                     # and can promote unrelated compositions.
                     if orientation_index == 0:
-                        neural_frames.append(semantic_frame(oriented))
+                        normalized = semantic_frame(oriented)
+                        neural_frames.append(normalized)
+                        # DINO's visual matching may safely treat these as
+                        # alternative views inside one reference group. They
+                        # improve inverted/mirrored object retrieval without
+                        # telling TinyCLIP that orientation has no meaning.
+                        dino_frames.extend((
+                            normalized,
+                            cv2.flip(normalized, 1),
+                            cv2.flip(normalized, 0),
+                            cv2.flip(normalized, -1),
+                        ))
+                for mask in reference_masks:
+                    for focused in _masked_reference_views(image, mask):
+                        normalized = semantic_frame(focused)
+                        masked_neural_frames.append(normalized)
+                        masked_dino_frames.extend((
+                            normalized, cv2.flip(normalized, 1),
+                            cv2.flip(normalized, 0), cv2.flip(normalized, -1)))
             else:
                 if Path(path).suffix.lower() in IMAGE_EXTENSIONS:
                     raise ValueError(
@@ -1105,13 +1674,25 @@ class ReconstructionEngine:
                     if (semantic_target_index < len(semantic_targets) and
                             seconds + .5 >=
                             semantic_targets[semantic_target_index]):
-                        neural_frames.append(semantic_frame(frame))
+                        if _informative_reference_frame(frame):
+                            normalized = semantic_frame(frame)
+                            neural_frames.append(normalized)
+                            dino_frames.append(normalized)
                         while (semantic_target_index < len(semantic_targets) and
                                seconds + .5 >=
                                semantic_targets[semantic_target_index]):
                             semantic_target_index += 1
                     if self.stop_cb and self.stop_cb():
                         return []
+                for mask in reference_masks:
+                    mask_frame = _video_frame_at(
+                        path, mask.get("seconds") or 0.0)
+                    for focused in _masked_reference_views(mask_frame, mask):
+                        normalized = semantic_frame(focused)
+                        masked_neural_frames.append(normalized)
+                        masked_dino_frames.extend((
+                            normalized, cv2.flip(normalized, 1),
+                            cv2.flip(normalized, 0), cv2.flip(normalized, -1)))
             if not descriptors:
                 raise ValueError(
                     f"No visual frames could be read from reference: {path}")
@@ -1132,12 +1713,38 @@ class ReconstructionEngine:
                     0, len(neural_frames) - 1, 48).round().astype(int)
                 neural_frames = [
                     neural_frames[index] for index in neural_indexes]
+            if len(masked_neural_frames) > 32:
+                indexes = np.linspace(
+                    0, len(masked_neural_frames) - 1, 32).round().astype(int)
+                masked_neural_frames = [
+                    masked_neural_frames[index] for index in indexes]
+            # A mask is an explicit focus instruction.  Its softly contextual
+            # view replaces the full-frame semantic evidence for this group;
+            # otherwise the model's max aggregation could still accept a
+            # background match and silently ignore what the user painted.
+            if masked_neural_frames:
+                neural_frames = masked_neural_frames
+            regular_dino_limit = max(16, 96 - min(64, len(masked_dino_frames)))
+            if len(dino_frames) > regular_dino_limit:
+                dino_indexes = np.linspace(
+                    0, len(dino_frames) - 1,
+                    regular_dino_limit).round().astype(int)
+                dino_frames = [dino_frames[index] for index in dino_indexes]
+            if len(masked_dino_frames) > 64:
+                indexes = np.linspace(
+                    0, len(masked_dino_frames) - 1, 64).round().astype(int)
+                masked_dino_frames = [
+                    masked_dino_frames[index] for index in indexes]
+            if masked_dino_frames:
+                dino_frames = masked_dino_frames
             groups.append({
                 "path": path,
                 "is_video": image is None,
                 "descriptors": np.stack(descriptors).astype(np.float32),
                 "poses": poses,
                 "neural_frames": neural_frames,
+                "dino_frames": dino_frames,
+                "mask_count": len(reference_masks),
             })
             if self.progress_cb:
                 self.progress_cb({
@@ -1190,6 +1797,7 @@ class ReconstructionEngine:
         semantic_support_count = None
         semantic_required_support = 1
         semantic_relation_candidates = None
+        semantic_source_values = None
         pose_groups = [group for group in groups if group["poses"]]
         pose_matrix = None
         pose_consensus = None
@@ -1273,6 +1881,7 @@ class ReconstructionEngine:
                 with SemanticEncoder(self.acceleration) as encoder:
                     source_semantic = self._source_semantic_embeddings(encoder)
                     if len(source_semantic) == len(scores):
+                        semantic_source_values = source_semantic
                         semantic_rows = []
                         semantic_centroids = []
                         for group in groups:
@@ -1354,16 +1963,31 @@ class ReconstructionEngine:
                                 semantic_support_count >=
                                 semantic_required_support)
                             if (any(group["is_video"] for group in groups) or
-                                    len(groups) >= 3):
-                                broad = np.flatnonzero(
-                                    (raw_rank >= .90) &
-                                    (semantic_support_count >= max(
-                                        1, semantic_required_support - 1)))
-                                if len(broad):
-                                    ranked_broad = broad[np.argsort(
-                                        semantic_raw[broad])[::-1]]
-                                    semantic_relation_candidates = (
-                                        ranked_broad[:128])
+                                    len(groups) >= 3 or has_reference_masks):
+                                # Relation/composition can be the user's real
+                                # query even when global CLIP appearance is
+                                # different (other people, room, clothing or
+                                # camera).  For short sources inspect every
+                                # sampled second.  Longer sources use a fixed
+                                # budget split between semantic leaders and a
+                                # uniform temporal cover, preventing the
+                                # semantic prefilter from making an entire
+                                # valid occurrence unreachable.
+                                candidate_budget = 384
+                                if len(semantic_raw) <= candidate_budget:
+                                    semantic_relation_candidates = np.arange(
+                                        len(semantic_raw), dtype=np.int32)
+                                else:
+                                    half = candidate_budget // 2
+                                    semantic_leaders = np.argsort(
+                                        semantic_raw)[-half:]
+                                    temporal_cover = np.linspace(
+                                        0, len(semantic_raw) - 1, half,
+                                        dtype=np.int32)
+                                    semantic_relation_candidates = np.unique(
+                                        np.concatenate((
+                                            semantic_leaders,
+                                            temporal_cover))).astype(np.int32)
                             rare = ((raw_rank >= .980) &
                                     (contrast_rank >= .850) &
                                     (robust_z >= 1.25) &
@@ -1424,18 +2048,24 @@ class ReconstructionEngine:
                         "error": str(exc),
                     })
         best_overall = float(np.max(scores))
-        if best_overall < float(confidence):
+        relation_rescue = bool(
+            semantic_relation_candidates is not None and
+            (pose_semantic_model_available() or dino_model_available()) and
+            (len(groups) > 1 or any(group["is_video"] for group in groups) or
+             has_reference_masks))
+        if best_overall < float(confidence) and not relation_rescue:
             return []
         threshold = max(float(confidence), min(.86, best_overall - .11))
 
         active = np.flatnonzero(scores >= threshold)
-        if not len(active):
+        if not len(active) and not relation_rescue:
             return []
         timing = probe_video_timing(self.source)
+        detected_cut_times = None
         groups_found = []
-        current = [int(active[0])]
+        current = [int(active[0])] if len(active) else []
         max_gap = max(1.25, self.sample_interval * 2.25)
-        for index in active[1:]:
+        for index in active[1:] if len(active) else []:
             index = int(index)
             if (self.source_times[index] -
                     self.source_times[current[-1]] <= max_gap):
@@ -1443,22 +2073,26 @@ class ReconstructionEngine:
             else:
                 groups_found.append(current)
                 current = [index]
-        groups_found.append(current)
+        if current:
+            groups_found.append(current)
         relation_temporal_context = False
+        relation_context_refined = False
 
         # Global semantic embeddings deliberately understand broad concepts.
         # Their remaining finalists are reranked by a tiny pose-trained visual
         # backbone which is substantially more sensitive to multiperson
         # arrangement.  It runs only on candidate peaks and references, never
         # over the full source, so modest computers retain bounded cost.
-        if (len(groups) > 1 and groups_found and
+        if ((len(groups) > 1 or any(group["is_video"] for group in groups) or
+             has_reference_masks) and
+                (groups_found or relation_rescue) and
                 semantic_percentile is not None and
-                pose_semantic_model_available()):
+                (pose_semantic_model_available() or dino_model_available())):
             try:
                 broad_relation = (
                     semantic_relation_candidates is not None and
                     (any(group["is_video"] for group in groups) or
-                     len(groups) >= 3))
+                     len(groups) >= 3 or has_reference_masks))
                 if broad_relation:
                     candidate_peaks = sorted(
                         int(index) for index in semantic_relation_candidates)
@@ -1469,6 +2103,7 @@ class ReconstructionEngine:
                 capture = cv2.VideoCapture(self.source)
                 candidate_frames = []
                 candidate_results = []
+                decoded_peaks = []
                 try:
                     for result_index, peak_index in enumerate(candidate_peaks):
                         capture.set(
@@ -1476,25 +2111,154 @@ class ReconstructionEngine:
                             float(self.source_times[peak_index]) * 1000.0)
                         ok, frame = capture.read()
                         if ok and frame is not None:
-                            candidate_frames.append(frame)
+                            candidate_frames.append(semantic_frame(frame))
                             candidate_results.append(result_index)
+                            decoded_peaks.append(peak_index)
                 finally:
                     capture.release()
                 if candidate_frames:
-                    with PoseSemanticEncoder(self.acceleration) as encoder:
-                        reference_vectors = []
-                        for group in groups:
-                            vectors = encoder.encode(
-                                group["neural_frames"], self.stop_cb)
-                            reference_vectors.append(vectors)
-                        candidate_vectors = encoder.encode(
-                            candidate_frames, self.stop_cb)
-                    if len(candidate_vectors) == len(candidate_frames):
-                        relation_rows = []
+                    candidate_peaks = decoded_peaks
+                    reference_vectors = []
+                    candidate_vectors = np.empty((0, 0), dtype=np.float32)
+                    if pose_semantic_model_available():
+                        with PoseSemanticEncoder(self.acceleration) as encoder:
+                            for group in groups:
+                                vectors = encoder.encode(
+                                    group["neural_frames"], self.stop_cb)
+                                reference_vectors.append(vectors)
+                            candidate_vectors = encoder.encode(
+                                candidate_frames, self.stop_cb)
+                    pose_ready = (
+                        not pose_semantic_model_available() or
+                        len(candidate_vectors) == len(candidate_frames))
+                    if pose_ready:
+                        pose_relation_rows = []
                         for vectors in reference_vectors:
                             if len(vectors):
-                                relation_rows.append(np.max(
+                                pose_relation_rows.append(np.max(
                                     vectors @ candidate_vectors.T, axis=0))
+                            else:
+                                pose_relation_rows.append(None)
+                        spatial_relation_rows = []
+                        with SemanticEncoder(self.acceleration) as encoder:
+                            spatial_references = [
+                                encoder.encode_spatial(
+                                    group["neural_frames"], self.stop_cb)
+                                for group in groups
+                            ]
+                            spatial_candidates = encoder.encode_spatial(
+                                candidate_frames, self.stop_cb)
+                        if len(spatial_candidates) == len(candidate_frames):
+                            for vectors in spatial_references:
+                                if len(vectors):
+                                    spatial_relation_rows.append(np.max(
+                                        vectors @ spatial_candidates.T,
+                                        axis=0))
+                                else:
+                                    spatial_relation_rows.append(None)
+                        dino_relation_rows = [None] * len(groups)
+                        if dino_model_available() and not (
+                                self.stop_cb and self.stop_cb()):
+                            try:
+                                def dino_progress(current, total):
+                                    if self.preview_cb and current:
+                                        preview_index = min(
+                                            len(candidate_frames) - 1,
+                                            max(0, int(current) - 1))
+                                        self.preview_cb(
+                                            candidate_frames[preview_index],
+                                            "source",
+                                            float(self.source_times[
+                                                candidate_peaks[preview_index]]))
+                                    if self.progress_cb:
+                                        self.progress_cb({
+                                            "stage": "scene_object",
+                                            "current": current,
+                                            "total": total,
+                                        })
+
+                                with DinoVisualEncoder(
+                                        self.acceleration) as encoder:
+                                    dino_references = []
+                                    for group in groups:
+                                        dino_references.append(
+                                            encoder.encode_views(
+                                                group["dino_frames"],
+                                                stop_cb=self.stop_cb))
+                                    dino_candidates = encoder.encode_views(
+                                        candidate_frames,
+                                        progress_cb=dino_progress,
+                                        stop_cb=self.stop_cb)
+                                if len(dino_candidates) == len(candidate_frames):
+                                    for group_index, vectors in enumerate(
+                                            dino_references):
+                                        if len(vectors):
+                                            pairwise = _dino_pairwise_scores(
+                                                vectors, dino_candidates)
+                                            if group.get("mask_count", 0):
+                                                # A masked match must recur in
+                                                # several scale/orientation
+                                                # views. One generic patch is
+                                                # not enough to validate an
+                                                # otherwise unrelated scene.
+                                                count = min(3, len(pairwise))
+                                                dino_relation_rows[group_index] = (
+                                                    np.partition(
+                                                        pairwise, -count,
+                                                        axis=0
+                                                    )[-count:].mean(axis=0))
+                                            else:
+                                                dino_relation_rows[group_index] = (
+                                                    np.max(pairwise, axis=0))
+                            except Exception as exc:
+                                if self.progress_cb:
+                                    self.progress_cb({
+                                        "stage": "scene_object_fallback",
+                                        "error": str(exc),
+                                    })
+                        relation_rows = []
+                        for group_index in range(len(groups)):
+                            pose_row = (pose_relation_rows[group_index]
+                                        if group_index < len(pose_relation_rows)
+                                        else None)
+                            spatial_row = (
+                                spatial_relation_rows[group_index]
+                                if group_index < len(spatial_relation_rows)
+                                else None)
+                            dino_row = dino_relation_rows[group_index]
+                            base_rows = []
+                            base_weights = []
+                            if spatial_row is not None:
+                                base_rows.append(spatial_row)
+                                base_weights.append(.60)
+                            if pose_row is not None:
+                                base_rows.append(pose_row)
+                                base_weights.append(.40)
+                            base_row = None
+                            if base_rows:
+                                weights = np.asarray(
+                                    base_weights, dtype=np.float32)
+                                weights /= np.sum(weights)
+                                base_row = np.average(
+                                    np.stack(base_rows), axis=0,
+                                    weights=weights)
+                            if dino_row is not None and base_row is not None:
+                                # Different backbones have incompatible raw
+                                # cosine scales. Map DINO ranks onto the base
+                                # distribution, then permit only an upward
+                                # correction. The new object model can recover
+                                # a variant but cannot erase an already strong
+                                # semantic/composition match.
+                                dino_rank = _percentile_ranks(dino_row)
+                                calibrated = np.quantile(
+                                    base_row, dino_rank).astype(np.float32)
+                                relation_rows.append(
+                                    base_row + .45 * np.maximum(
+                                        0.0, calibrated - base_row))
+                            elif base_row is not None:
+                                relation_rows.append(base_row)
+                            elif dino_row is not None:
+                                relation_rows.append(dino_row)
                         if relation_rows:
                             relation_matrix = np.stack(relation_rows)
                             required = min(
@@ -1507,6 +2271,7 @@ class ReconstructionEngine:
                             best_relation = float(np.max(relation_scores))
                             spread = best_relation - float(
                                 np.min(relation_scores))
+                            gate = None
                             # Filter only when this independent model has a
                             # meaningful margin. Near-ties contain no honest
                             # evidence and must not be resolved arbitrarily.
@@ -1515,7 +2280,28 @@ class ReconstructionEngine:
                                 # search result: candidates outside a narrow,
                                 # independently measured composition margin
                                 # are omitted instead of presented as guesses.
-                                gate = best_relation - .015
+                                # Calibrate the composition model against all
+                                # candidates in this source.  A fixed margin
+                                # below the single global maximum turns an
+                                # occurrence search into a best-frame search;
+                                # a robust upper-tail gate retains separate
+                                # valid occurrences while still rejecting the
+                                # bulk of unrelated material.
+                                relation_median = float(np.median(
+                                    relation_scores))
+                                relation_mad = float(np.median(np.abs(
+                                    relation_scores - relation_median)))
+                                relation_sigma = max(
+                                    1.4826 * relation_mad, 1e-4)
+                                upper_tail = float(np.percentile(
+                                    relation_scores, 78.0))
+                                gate = max(
+                                    best_relation - .055,
+                                    upper_tail,
+                                    relation_median + .65 * relation_sigma)
+                                valley = _strong_score_valley(relation_scores)
+                                if valley is not None:
+                                    gate = min(gate, valley)
                                 if broad_relation:
                                     accepted_indexes = []
                                     for relation_index, value in enumerate(
@@ -1534,14 +2320,28 @@ class ReconstructionEngine:
                                             float(relation_confidence))
                                         accepted_indexes.append(source_index)
                                     accepted_indexes.sort()
+                                    if detected_cut_times is None:
+                                        detected_cut_times = (
+                                            self._scene_cut_times(timing))
+                                    cut_times = detected_cut_times
                                     relation_clusters = []
                                     for index in accepted_indexes:
-                                        if (relation_clusters and
+                                        crosses_cut = False
+                                        if relation_clusters and cut_times:
+                                            previous_time = float(
+                                                self.source_times[
+                                                    relation_clusters[-1][-1]])
+                                            current_time = float(
+                                                self.source_times[index])
+                                            crosses_cut = any(
+                                                previous_time < cut <= current_time
+                                                for cut in cut_times)
+                                        if (relation_clusters and not crosses_cut and
                                                 self.source_times[index] -
                                                 self.source_times[
                                                     relation_clusters[-1][-1]] <=
-                                                max(18.0,
-                                                    self.sample_interval * 18)):
+                                                max(1.25,
+                                                    self.sample_interval * 2.25)):
                                             relation_clusters[-1].append(index)
                                         else:
                                             relation_clusters.append([index])
@@ -1555,16 +2355,10 @@ class ReconstructionEngine:
                                     # a timeline full of guesses.
                                     dense_clusters = [
                                         cluster for cluster in relation_clusters
-                                        if len(cluster) >= 3
+                                        if len(cluster) >= 2
                                     ]
                                     if dense_clusters:
-                                        strongest_count = max(
-                                            len(cluster)
-                                            for cluster in dense_clusters)
-                                        filtered = [
-                                            cluster for cluster in dense_clusters
-                                            if len(cluster) == strongest_count
-                                        ]
+                                        filtered = dense_clusters
                                     else:
                                         filtered = []
                                     if not filtered and len(relation_scores):
@@ -1584,10 +2378,24 @@ class ReconstructionEngine:
                                         if result_index in accepted_results
                                     ]
                                 if filtered:
+                                    if broad_relation:
+                                        filtered = (
+                                            self._refine_local_semantic_context(
+                                                filtered, candidate_peaks,
+                                                candidate_vectors,
+                                                semantic_source_values,
+                                                timing))
+                                        relation_context_refined = True
                                     groups_found = filtered
                                     relation_temporal_context = broad_relation
                             self._last_scene_relation_scores = (
                                 relation_scores.copy())
+                            self._last_scene_relation_matrix = (
+                                relation_matrix.copy())
+                            self._last_scene_relation_candidates = np.asarray(
+                                candidate_peaks, dtype=np.int32)
+                            self._last_scene_relation_gate = (
+                                float(gate) if gate is not None else None)
                             if self.progress_cb:
                                 self.progress_cb({
                                     "stage": "scene_relation",
@@ -1628,7 +2436,7 @@ class ReconstructionEngine:
                 center = float(self.source_times[peak_index])
                 start = max(0.0, center - self.sample_interval * .5)
                 end = min(timing.duration, center + self.sample_interval * .5)
-            if relation_temporal_context:
+            if relation_temporal_context and not relation_context_refined:
                 # Sparse semantic confirmations identify the occurrence, not
                 # necessarily its first/last meaningful frame. Add bounded,
                 # duration-aware handles so exports contain the surrounding
@@ -1637,8 +2445,6 @@ class ReconstructionEngine:
                 context = min(10.0, max(5.0, (end - start) * .15))
                 start = max(0.0, start - context)
                 end = min(timing.duration, end + context)
-                start, end = self._scene_context_bounds(
-                    float(self.source_times[peak_index]), start, end, timing)
             # Refine only a bounded neighborhood.  This gives frame-near
             # boundaries without paying native-frame analysis over the whole
             # source.  A lower hysteresis threshold keeps the complete shot
@@ -1695,6 +2501,14 @@ class ReconstructionEngine:
                 peak_index_score = float(refined_scores[refined_peak])
             else:
                 peak_index_score = float(scores[peak_index])
+            # Boundary refinement and adaptive handles must never reopen a
+            # neighboring shot. Detect cuts once per search and make this the
+            # final authority after every other temporal adjustment.
+            if detected_cut_times is None:
+                detected_cut_times = self._scene_cut_times(timing)
+            start, end = self._clamp_to_detected_shot(
+                float(self.source_times[peak_index]), start, end,
+                detected_cut_times, timing.duration)
             contributing = [
                 groups[group_index]["path"]
                 for group_index in range(len(groups))
@@ -1764,6 +2578,32 @@ class ReconstructionEngine:
                 "reference_files": contributing,
                 "evidence_count": max(1, evidence),
             })
+        # Independent evidence islands may expand to the same visual shot or
+        # land in adjacent shots belonging to one broader scene. Consolidate
+        # both cases so export does not fragment one occurrence into many
+        # tiny clips merely because the editor changed camera angle.
+        results.sort(key=lambda item: item["start_seconds"])
+        merged = []
+        for item in results:
+            if (merged and self._same_export_context(
+                    merged[-1], item, semantic_source_values,
+                    detected_cut_times)):
+                previous = merged[-1]
+                if item["confidence"] > previous["confidence"]:
+                    previous["peak_seconds"] = item["peak_seconds"]
+                previous["start_seconds"] = min(
+                    previous["start_seconds"], item["start_seconds"])
+                previous["end_seconds"] = max(
+                    previous["end_seconds"], item["end_seconds"])
+                previous["confidence"] = max(
+                    previous["confidence"], item["confidence"])
+                previous["reference_files"] = list(dict.fromkeys(
+                    previous["reference_files"] + item["reference_files"]))
+                previous["evidence_count"] = max(
+                    previous["evidence_count"], item["evidence_count"])
+            else:
+                merged.append(item)
+        results = merged
         results.sort(key=lambda item: (
             -item["confidence"], item["start_seconds"]))
         results = results[:max(1, int(maximum_results))]
@@ -1812,6 +2652,156 @@ class ReconstructionEngine:
         selected.reverse()
         return [candidate_rows[row][candidate] for row, candidate in enumerate(selected)]
 
+    @staticmethod
+    def _restoration_ai_fusion(appearance, dino_score, row_median):
+        """Add bounded learned evidence without replacing exact matching.
+
+        DINO cosine values vary with the material, so their useful signal is
+        primarily relative to the other candidates for the same target frame.
+        The small absolute component helps when every classical descriptor is
+        weakened by a crop, overlay or colour treatment.  The learned layer
+        can move an ambiguous candidate, but can never manufacture a strong
+        match from weak numerical evidence by itself.
+        """
+        appearance = float(appearance)
+        relative = float(dino_score) - float(row_median)
+        absolute = (float(dino_score) - .62) / .30
+        adjustment = float(np.clip(.16 * relative + .018 * absolute,
+                                   -.035, .045))
+        return float(np.clip(appearance + adjustment, -1.0, 1.0))
+
+    @staticmethod
+    def _frames_at_times(path, times, stop_cb=None,
+                         size=(448, 252)):
+        """Decode a bounded set of exact candidates without retaining video."""
+        capture = cv2.VideoCapture(os.fspath(path))
+        if not capture.isOpened():
+            return {}
+        frames = {}
+        try:
+            for seconds in sorted(set(float(value) for value in times)):
+                if stop_cb and stop_cb():
+                    return {}
+                capture.set(cv2.CAP_PROP_POS_MSEC, max(0.0, seconds) * 1000.0)
+                ok, frame = capture.read()
+                if ok and frame is not None and frame.size:
+                    # The learned verifier never renders these frames. Keep a
+                    # bounded analysis copy instead of retaining hundreds of
+                    # full-resolution images on modest machines.
+                    frames[seconds] = cv2.resize(
+                        frame, tuple(size), interpolation=cv2.INTER_AREA)
+        finally:
+            capture.release()
+        return frames
+
+    def _rerank_restoration_candidates(self, reference, reference_times,
+                                       candidate_rows):
+        """Use DINOv2 only to disambiguate a bounded classical shortlist."""
+        if (not self.enable_ai_assist or not dino_model_available() or
+                not candidate_rows or (self.stop_cb and self.stop_cb())):
+            return candidate_rows
+
+        ambiguous = []
+        for index, row in enumerate(candidate_rows):
+            if len(row) < 2:
+                continue
+            ordered = sorted(row, key=lambda item: item[1], reverse=True)
+            best, runner_up = float(ordered[0][1]), float(ordered[1][1])
+            # Preserve decisive exact matches and hopeless noise.  The model
+            # exists to resolve the middle where crops/effects confuse the
+            # compact descriptor.
+            if .55 <= best < .965 and best - runner_up < .14:
+                ambiguous.append((best - runner_up, index))
+        if not ambiguous:
+            return candidate_rows
+
+        # Work stays bounded on long videos. Prefer the most ambiguous rows;
+        # the classical temporal alignment still evaluates the full target.
+        selected = sorted(ambiguous)[:64]
+        selected_indexes = [index for _margin, index in selected]
+        selected_times = [reference_times[index] for index in selected_indexes]
+        reference_frames = self._frames_at_times(
+            reference, selected_times, self.stop_cb)
+        source_times = []
+        for index in selected_indexes:
+            source_times.extend(item[0] for item in candidate_rows[index][:4])
+        source_frames = self._frames_at_times(
+            self.source, source_times, self.stop_cb)
+        if not reference_frames or not source_frames:
+            return candidate_rows
+
+        try:
+            with DinoVisualEncoder(self.acceleration) as encoder:
+                usable_indexes = [
+                    index for index in selected_indexes
+                    if float(reference_times[index]) in reference_frames]
+                unique_source_times = sorted(source_frames)
+                if not usable_indexes or not unique_source_times:
+                    return candidate_rows
+                total_ai_frames = len(usable_indexes) + len(unique_source_times)
+                completed_ai_frames = 0
+
+                def ai_progress(current, _total):
+                    if self.progress_cb:
+                        self.progress_cb({
+                            "stage": "restoration_ai",
+                            "current": completed_ai_frames + int(current),
+                            "total": total_ai_frames,
+                        })
+
+                reference_vectors = encoder.encode_views(
+                    [reference_frames[float(reference_times[index])]
+                     for index in usable_indexes],
+                    progress_cb=ai_progress,
+                    stop_cb=self.stop_cb)
+                completed_ai_frames = len(usable_indexes)
+                source_vectors = encoder.encode_views(
+                    [source_frames[seconds] for seconds in unique_source_times],
+                    progress_cb=ai_progress,
+                    stop_cb=self.stop_cb)
+                if (len(reference_vectors) != len(usable_indexes) or
+                        len(source_vectors) != len(unique_source_times)):
+                    return candidate_rows
+                source_lookup = {
+                    seconds: position
+                    for position, seconds in enumerate(unique_source_times)}
+                learned = _dino_pairwise_scores(
+                    reference_vectors, source_vectors)
+                reranked = list(candidate_rows)
+                for learned_row, row_index in enumerate(usable_indexes):
+                    row = candidate_rows[row_index]
+                    available = [
+                        (item, source_lookup.get(float(item[0])))
+                        for item in row]
+                    scores = [float(learned[learned_row, position])
+                              for _item, position in available
+                              if position is not None]
+                    if len(scores) < 2:
+                        continue
+                    median = float(np.median(scores))
+                    fused = []
+                    for item, position in available:
+                        if position is None:
+                            fused.append(item)
+                            continue
+                        fused.append((
+                            item[0], self._restoration_ai_fusion(
+                                item[1], learned[learned_row, position], median),
+                            *item[2:]))
+                    reranked[row_index] = sorted(
+                        fused, key=lambda item: item[1], reverse=True)
+                if self.progress_cb:
+                    self.progress_cb({
+                        "stage": "restoration_ai", "current": total_ai_frames,
+                        "total": total_ai_frames, "complete": True,
+                    })
+                return reranked
+        except Exception:
+            # The AI pack is optional. Missing runtimes, unsupported devices
+            # and damaged checkpoints must leave the proven base pipeline
+            # fully operational.
+            return candidate_rows
+
     def coarse_video_matches(self, reference, interval_seconds=1.0,
                              candidate_limit=8):
         """Match sampled reference frames against the indexed source."""
@@ -1832,6 +2822,8 @@ class ReconstructionEngine:
             if self.progress_cb:
                 self.progress_cb({"stage": "match", "frames": len(reference_times),
                                   "reference_seconds": seconds})
+        candidate_rows = self._rerank_restoration_candidates(
+            reference, reference_times, candidate_rows)
         aligned = self._temporal_alignment(reference_times, candidate_rows)
         return [VisualMatch(reference_time, source_time, score, mirrored)
                 for reference_time, (source_time, score, mirrored)

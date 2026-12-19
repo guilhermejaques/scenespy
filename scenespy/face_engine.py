@@ -80,6 +80,7 @@ class FaceDetectionEngine:
                  previewer=None, profile="Normal", accel="cpu", preview_enabled=True,
                  reset_frames=None, keep_rejected=False, face_callback=None,
                  pipeline_timings=None, identity_images=None,
+                 identity_masks=None,
                  identity_threshold=0.45):
         self.video = video
         self.output = output
@@ -109,9 +110,13 @@ class FaceDetectionEngine:
         self._stage_timings = dict(pipeline_timings or {})
         self.identity_images = [
             os.path.abspath(path) for path in (identity_images or []) if path]
+        self.identity_masks = [
+            dict(mask) for mask in (identity_masks or [])
+            if isinstance(mask, dict)]
         self.identity_threshold = float(identity_threshold)
         self.identity_references = []
         self.face_recognizer = None
+        self.appearance_tracking = False
 
         self.device = None
         self.model = None
@@ -230,13 +235,35 @@ class FaceDetectionEngine:
             self.mp_face = mp.solutions.face_mesh.FaceMesh(
                 static_image_mode=False, max_num_faces=2, refine_landmarks=True,
                 min_detection_confidence=0.5, min_tracking_confidence=0.5)
-        if self.identity_mode:
+        # SFace is a silent appearance assistant for ordinary Face Detection
+        # only when the optional visual AI pack is present.  Find Faces keeps
+        # its existing mandatory identity behavior.  Any auxiliary failure is
+        # a no-op and must never prevent the base detector from running.
+        if not self.identity_mode:
+            try:
+                from .semantic_engine import semantic_model_available
+                self.appearance_tracking = bool(
+                    semantic_model_available() and
+                    os.path.isfile(SFACE_MODEL_FILE))
+            except Exception:
+                self.appearance_tracking = False
+        if self.identity_mode or self.appearance_tracking:
             if not os.path.isfile(SFACE_MODEL_FILE):
-                raise RuntimeError(
-                    "Find Faces requires the bundled SFace recognition model.\n\n"
-                    f"Missing file: {SFACE_MODEL_FILE}")
-            self.face_recognizer = cv2.FaceRecognizerSF.create(
-                SFACE_MODEL_FILE, "")
+                if self.identity_mode:
+                    raise RuntimeError(
+                        "Find Faces requires the bundled SFace recognition model.\n\n"
+                        f"Missing file: {SFACE_MODEL_FILE}")
+                self.appearance_tracking = False
+            else:
+                try:
+                    self.face_recognizer = cv2.FaceRecognizerSF.create(
+                        SFACE_MODEL_FILE, "")
+                except Exception:
+                    if self.identity_mode:
+                        raise
+                    self.appearance_tracking = False
+                    self.face_recognizer = None
+        if self.identity_mode:
             self.identity_references = self._load_identity_references()
             if not self.identity_references:
                 raise RuntimeError(
@@ -293,6 +320,8 @@ class FaceDetectionEngine:
         return self._recognition_crop(image[iy1:iy2, ix1:ix2])
 
     def _load_identity_references(self):
+        from .reconstruction_engine import _rasterize_reference_mask
+
         references = []
         for path in self.identity_images:
             image = cv2.imread(path)
@@ -322,14 +351,79 @@ class FaceDetectionEngine:
                           keypoints_xy[index].detach().cpu().numpy())
                 aligned = self._aligned_identity_face(
                     image, (x1, y1, x2, y2), points, confidence)
-                candidates.append((area * confidence, aligned))
+                candidates.append({
+                    "quality": area * confidence,
+                    "aligned": aligned,
+                    "box": (x1, y1, x2, y2),
+                })
             if not candidates:
                 continue
-            _score, face = max(candidates, key=lambda item: item[0])
-            feature = self._identity_feature(face)
-            if feature is not None:
-                references.append({"file": path, "feature": feature})
+            key = os.path.normcase(os.path.abspath(os.path.normpath(path)))
+            masks = [
+                mask for mask in self.identity_masks
+                if os.path.normcase(os.path.abspath(os.path.normpath(
+                    str(mask.get("source") or "")))) == key
+            ]
+            selected = []
+            if masks:
+                used = set()
+                for mask in masks:
+                    raster = _rasterize_reference_mask(
+                        mask, image.shape[1], image.shape[0])
+                    ranked = []
+                    for candidate_index, candidate in enumerate(candidates):
+                        priority = self._masked_face_priority(
+                            raster, candidate["box"])
+                        if priority > .02:
+                            ranked.append((
+                                priority, candidate["quality"],
+                                candidate_index))
+                    if ranked:
+                        candidate_index = max(ranked)[2]
+                        if candidate_index not in used:
+                            used.add(candidate_index)
+                            selected.append((candidate_index, mask))
+            else:
+                selected.append((max(
+                    range(len(candidates)),
+                    key=lambda index: candidates[index]["quality"]), None))
+
+            for candidate_index, mask in selected:
+                feature = self._identity_feature(
+                    candidates[candidate_index]["aligned"])
+                if feature is not None:
+                    references.append({
+                        "file": path,
+                        "feature": feature,
+                        "mask_id": (str(mask.get("mask_id") or "")
+                                    if mask else ""),
+                    })
         return references
+
+    @staticmethod
+    def _masked_face_priority(mask, box):
+        """Measure how deliberately one painted region selects a face box."""
+        if mask is None or not getattr(mask, "size", 0):
+            return 0.0
+        height, width = mask.shape[:2]
+        x1, y1, x2, y2 = [int(value) for value in box]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(width, x2), min(height, y2)
+        if x2 <= x1 or y2 <= y1:
+            return 0.0
+        selected = mask >= 32
+        mask_area = int(np.count_nonzero(selected))
+        overlap = int(np.count_nonzero(selected[y1:y2, x1:x2]))
+        if not mask_area or not overlap:
+            return 0.0
+        face_area = max(1, (x2 - x1) * (y2 - y1))
+        face_coverage = overlap / face_area
+        mask_precision = overlap / mask_area
+        center_selected = float(bool(selected[
+            min(height - 1, (y1 + y2) // 2),
+            min(width - 1, (x1 + x2) // 2)]))
+        return float(
+            .55 * face_coverage + .35 * mask_precision + .10 * center_selected)
 
     def _identity_match(self, track):
         scored = []
@@ -497,8 +591,29 @@ class FaceDetectionEngine:
         pairs = []
         for track_idx, track in enumerate(tracks):
             for det_idx, detection in enumerate(detections):
-                score = self._iou(track["box"], detection["box"])
-                if score >= threshold:
+                overlap = self._iou(track["box"], detection["box"])
+                appearance = None
+                left = track.get("appearance_feature")
+                right = detection.get("appearance_feature")
+                if self.appearance_tracking and left is not None and right is not None:
+                    try:
+                        appearance = float(np.clip(
+                            np.dot(np.asarray(left).reshape(-1),
+                                   np.asarray(right).reshape(-1)), -1.0, 1.0))
+                    except Exception:
+                        appearance = None
+                # IoU remains authoritative. Appearance can break ambiguous
+                # ties or recover the same face after quick motion, but never
+                # invalidates a match the proven tracker would have accepted.
+                eligible = overlap >= threshold
+                if not eligible and appearance is not None:
+                    eligible = overlap >= 0.08 and appearance >= 0.58
+                if eligible:
+                    score = overlap
+                    if appearance is not None:
+                        score = overlap * 0.82 + max(0.0, appearance) * 0.18
+                        if overlap < threshold:
+                            score -= 0.08
                     pairs.append((score, track_idx, det_idx))
         pairs.sort(reverse=True)
         matched_tracks = set()
@@ -638,6 +753,7 @@ class FaceDetectionEngine:
             "review_candidates": [candidate],
             "identity_samples": [(float(detection["quality"]),
                                   detection["identity_face"].copy())],
+            "appearance_feature": detection.get("appearance_feature"),
         }
 
     def _update_face_track(self, track, detection, ttl_frames, min_lm_frames, frame_idx, fps):
@@ -667,6 +783,8 @@ class FaceDetectionEngine:
             track["best_time"] = timestamp
             track["best_frame"] = int(frame_idx)
             track["review_candidates"] = list(recent)
+            if detection.get("appearance_feature") is not None:
+                track["appearance_feature"] = detection["appearance_feature"]
         elif len(track.setdefault("review_candidates", [])) < 31:
             track["review_candidates"].append(candidate)
         if detection.get("landmarks_valid") or (
@@ -881,7 +999,10 @@ class FaceDetectionEngine:
                                        boxes_keypoints[box_index].detach().cpu().numpy())
                     identity_face = self._aligned_identity_face(
                         frame, (x1, y1, x2, y2), identity_points,
-                        confidence) if self.identity_mode else face_raw
+                        confidence) if (self.identity_mode or self.appearance_tracking) else face_raw
+                    appearance_feature = (
+                        self._identity_feature(identity_face)
+                        if self.appearance_tracking else None)
                     detections.append({
                         "box": (x1, y1, x2, y2),
                         "crop_box": (cx1, cy1, cx2, cy2),
@@ -894,6 +1015,7 @@ class FaceDetectionEngine:
                         "touches_top": y1 <= max(2, int(frame.shape[0] * 0.03)),
                         "landmarks_valid": landmarks_valid,
                         "identity_face": identity_face,
+                        "appearance_feature": appearance_feature,
                     })
 
                 for t in tracks:

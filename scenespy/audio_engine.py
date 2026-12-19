@@ -8,6 +8,8 @@ import time
 import av
 import numpy as np
 
+from . import shared
+
 
 _AUDIO_PROFILES = {
     "Low": {
@@ -146,6 +148,143 @@ def detect_audio_regions(levels_db, window_seconds, profile="Normal",
     return regions, stats
 
 
+def _refine_regions_with_optional_speech(levels_db, regions, speech_probabilities,
+                                         window_seconds, stats):
+    """Preserve low musical beds between spoken passages without removing base hits.
+
+    Silero is supporting evidence only: every region accepted by the established
+    level detector remains accepted.  Speech can extend it and a quiet interval
+    can be bridged only when it is bounded by speech and remains acoustically
+    consistent with its surroundings.
+    """
+    levels = np.asarray(levels_db, dtype=np.float32)
+    probabilities = np.asarray(speech_probabilities, dtype=np.float32)
+    if levels.size == 0 or probabilities.size == 0:
+        return list(regions), False
+    source_times = (np.arange(probabilities.size, dtype=np.float32) + 0.5) * 0.032
+    target_times = (np.arange(levels.size, dtype=np.float32) + 0.5) * window_seconds
+    speech = np.interp(target_times, source_times, probabilities,
+                       left=0.0, right=0.0)
+
+    active = np.zeros(levels.size, dtype=bool)
+    for start, end in regions:
+        left = max(0, min(len(active), int(math.floor(start / window_seconds))))
+        right = max(left, min(len(active), int(math.ceil(end / window_seconds))))
+        active[left:right] = True
+    original = active.copy()
+
+    # Clear speech is allowed to rescue quiet dialogue, with short hysteresis
+    # so syllable gaps do not generate edit boundaries.
+    active |= speech >= 0.62
+    active = _close_short_gaps(active, max(1, round(0.45 / window_seconds)))
+
+    look = max(1, round(2.5 / window_seconds))
+    maximum_bed_gap = max(1, round(8.0 / window_seconds))
+    noise = float(stats.get("noise_floor_dbfs", np.percentile(levels, 20)))
+    threshold = float(stats.get("threshold_dbfs", noise + 9.0))
+    for start, end in list(_boolean_runs(~active)):
+        if start == 0 or end == len(active) or end - start > maximum_bed_gap:
+            continue
+        left_start = max(0, start - look)
+        right_end = min(len(active), end + look)
+        left_speech = speech[left_start:start]
+        right_speech = speech[end:right_end]
+        if (left_speech.size == 0 or right_speech.size == 0 or
+                float(np.max(left_speech)) < 0.62 or
+                float(np.max(right_speech)) < 0.62):
+            continue
+        gap_levels = levels[start:end]
+        left_levels = levels[left_start:start]
+        right_levels = levels[end:right_end]
+        if not gap_levels.size or not left_levels.size or not right_levels.size:
+            continue
+        gap_median = float(np.median(gap_levels))
+        context_median = float(np.median(np.concatenate(
+            (left_levels, right_levels))))
+        # A continuous low bed may fall below the event threshold, but should
+        # remain clearly above the recording floor and near its local context.
+        bed_floor = min(threshold - 5.0, noise + 2.0)
+        if (gap_median >= bed_floor and
+                abs(gap_median - context_median) <= 12.0):
+            active[start:end] = True
+
+    if np.array_equal(active, original):
+        return list(regions), False
+    refined = [
+        (start * window_seconds, end * window_seconds)
+        for start, end in _boolean_runs(active) if end > start
+    ]
+    return refined, True
+
+
+class _OptionalSileroVad:
+    """Small stateful ONNX speech detector loaded only from the AI pack."""
+
+    frame_samples = 512
+
+    def __init__(self):
+        self.model = None
+        self.torch = None
+        self.pending = np.empty(0, dtype=np.float32)
+        self.probabilities = []
+        try:
+            shared.add_ai_pack_to_path()
+            if not shared._ensure_torch():
+                return
+            from silero_vad import load_silero_vad
+            self.torch = shared.torch
+            self.model = load_silero_vad(onnx=True)
+            reset = getattr(self.model, "reset_states", None)
+            if reset:
+                reset()
+        except Exception:
+            self.model = None
+            self.torch = None
+
+    @property
+    def available(self):
+        return self.model is not None and self.torch is not None
+
+    def feed(self, mono_samples):
+        if not self.available:
+            return
+        try:
+            values = np.asarray(mono_samples, dtype=np.float32).reshape(-1)
+            if self.pending.size:
+                values = np.concatenate((self.pending, values))
+            complete = values.size // self.frame_samples
+            for index in range(complete):
+                chunk = values[
+                    index * self.frame_samples:(index + 1) * self.frame_samples]
+                tensor = self.torch.from_numpy(chunk)
+                self.probabilities.append(float(self.model(tensor, 16000).item()))
+            self.pending = values[complete * self.frame_samples:].copy()
+        except Exception:
+            # A runtime/provider/model failure restores the exact legacy path.
+            self.model = None
+            self.torch = None
+            self.pending = np.empty(0, dtype=np.float32)
+            self.probabilities.clear()
+
+    def finish(self):
+        if self.available and self.pending.size:
+            padded = np.zeros(self.frame_samples, dtype=np.float32)
+            padded[:self.pending.size] = self.pending
+            self.feed(padded[:self.frame_samples - self.pending.size])
+        result = list(self.probabilities) if self.available else []
+        try:
+            reset = getattr(self.model, "reset_states", None)
+            if reset:
+                reset()
+        except Exception:
+            pass
+        self.model = None
+        self.torch = None
+        self.pending = np.empty(0, dtype=np.float32)
+        self.probabilities.clear()
+        return result
+
+
 class AudioDetectionEngine:
     """Decode the complete audio stream and identify contextual activity."""
 
@@ -236,7 +375,9 @@ class AudioDetectionEngine:
         started = time.perf_counter()
         self._started_at = time.time()
         self._status("Analyzing complete audio track", 0.02)
+        speech_detector = None
         try:
+            speech_detector = _OptionalSileroVad()
             self._container = av.open(self.video)
             video_stream = next(
                 (item for item in self._container.streams
@@ -279,6 +420,12 @@ class AudioDetectionEngine:
                     audio_frame.to_ndarray(), dtype=np.float32)
                 if samples.ndim == 1:
                     samples = samples.reshape(1, -1)
+                if speech_detector.available:
+                    # Select the strongest channel per decoded frame. This
+                    # avoids opposite-phase cancellation while retaining the
+                    # original full-track decode and timing.
+                    channel_energy = np.mean(samples * samples, axis=1)
+                    speech_detector.feed(samples[int(np.argmax(channel_energy))])
                 if pending is not None and pending.size:
                     samples = np.concatenate((pending, samples), axis=1)
                 complete = samples.shape[1] // window_samples
@@ -326,6 +473,10 @@ class AudioDetectionEngine:
             seconds_regions, self.stats = detect_audio_regions(
                 self.levels_db, self.window_seconds, self.profile,
                 self.threshold_dbfs)
+            speech_probabilities = speech_detector.finish()
+            seconds_regions, _speech_refined = _refine_regions_with_optional_speech(
+                self.levels_db, seconds_regions, speech_probabilities,
+                self.window_seconds, self.stats)
             self.regions_seconds = list(seconds_regions)
             total_frames = self.total_frames or max(1, round(duration * self.fps))
             regions = []
@@ -357,6 +508,8 @@ class AudioDetectionEngine:
             return True
         finally:
             self._ended_at = time.time()
+            if speech_detector is not None:
+                speech_detector.finish()
             if self._container is not None:
                 self._container.close()
                 self._container = None

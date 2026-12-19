@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import base64
 import copy
 import hashlib
 import math
@@ -26,13 +27,14 @@ from pathlib import Path
 import av
 import certifi
 import cv2
+import numpy as np
 import qtawesome as qta
 from PIL import Image
 
 from PySide6.QtCore import (QEasingCurve, QEvent, QLocale, QPoint, QPointF, QProcess, QProcessEnvironment, QPropertyAnimation,
                             QRect, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, QVariantAnimation,
                             Signal)
-from PySide6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QFontDatabase,
+from PySide6.QtGui import (QAction, QBrush, QColor, QCursor, QDesktopServices, QFont, QFontDatabase,
                            QFontMetrics,
                            QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath,
                            QPen, QPixmap, QPolygonF)
@@ -57,7 +59,7 @@ from .face_engine import FaceDetectionEngine, draw_face_marker
 from .audio_engine import AudioDetectionEngine
 from .frame_map import FrameMap, create_analysis_proxy, create_playback_proxy
 from .scene_engine import SceneEngine
-from .reconstruction_engine import (ReconstructionEngine,
+from .reconstruction_engine import (IMAGE_EXTENSIONS, ReconstructionEngine,
                                     ReconstructionSegment,
                                     probe_video_timing)
 from .reconstruction_audio import AudioReconstructionEngine
@@ -2042,6 +2044,985 @@ class ClipThumbnailDecodeTask(QThread):
                 self.results.append((key, qimage, source_frame))
         finally:
             cap.release()
+
+
+class ReferenceMaskCanvas(QWidget):
+    """Small normalized-stroke editor for one visual reference mask."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(620, 350)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self._image = QImage()
+        self._strokes = []
+        self._active_stroke = None
+        self._tool = "include"
+        self._radius = .035
+        self._magic_tolerance = 28.0
+        self._region_overlay_cache = OrderedDict()
+        self._coverage_mask = np.zeros((1, 1), dtype=np.uint8)
+        self._active_stroke_changed = False
+        self._last_magic_region = None
+
+    def set_pil_image(self, image):
+        image = image.convert("RGB")
+        # The editor occupies roughly 620x350 pixels. Keeping a bounded
+        # high-quality working copy avoids multi-megapixel flood-fill and
+        # repaint stalls, while normalized strokes/regions still scale back
+        # to the untouched source image in the analysis pipeline.
+        image.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+        self._image = QImage(
+            image.tobytes("raw", "RGB"), image.width, image.height,
+            image.width * 3, QImage.Format.Format_RGB888).copy()
+        self._region_overlay_cache.clear()
+        self._coverage_mask = np.zeros(
+            (image.height, image.width), dtype=np.uint8)
+        self.update()
+
+    def rgb_array(self):
+        if self._image.isNull():
+            return None
+        image = self._image.convertToFormat(QImage.Format.Format_RGB888)
+        width, height = image.width(), image.height()
+        raw = np.frombuffer(image.bits(), dtype=np.uint8,
+                            count=image.sizeInBytes())
+        return raw.reshape(
+            height, image.bytesPerLine())[:, :width * 3].reshape(
+                height, width, 3).copy()
+
+    def clear_mask(self):
+        self._strokes.clear()
+        self._active_stroke = None
+        self._region_overlay_cache.clear()
+        if not self._image.isNull():
+            self._coverage_mask = np.zeros(
+                (self._image.height(), self._image.width()), dtype=np.uint8)
+        self.update()
+
+    def set_strokes(self, strokes):
+        self._strokes = copy.deepcopy([
+            stroke for stroke in (strokes or [])
+            if isinstance(stroke, dict)
+        ])
+        self._active_stroke = None
+        self._region_overlay_cache.clear()
+        if not self._image.isNull():
+            from .reconstruction_engine import _rasterize_reference_mask
+            self._coverage_mask = _rasterize_reference_mask(
+                {"strokes": self._strokes},
+                self._image.width(), self._image.height())
+        self.update()
+
+    def set_tool(self, tool):
+        self._tool = tool if tool in {"erase", "magic"} else "include"
+        if self._tool == "erase":
+            pixmap = qta.icon(
+                "fa6s.eraser", color="#f3f4f6",
+                color_active="#ffffff").pixmap(QSize(24, 24))
+            # The lower-left corner represents the eraser contact point, so
+            # strokes still begin exactly where the user aims.
+            self.setCursor(QCursor(pixmap, 4, 20))
+        elif self._tool == "magic":
+            pixmap = qta.icon(
+                "fa6s.wand-magic-sparkles", color="#f3d45f",
+                color_active="#fff0a5").pixmap(QSize(24, 24))
+            self.setCursor(QCursor(pixmap, 3, 21))
+        else:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def set_radius(self, value):
+        self._radius = max(.008, min(.12, float(value)))
+
+    def set_magic_tolerance(self, value):
+        self._magic_tolerance = max(3.0, min(80.0, float(value)))
+
+    def strokes(self):
+        return copy.deepcopy(self._strokes)
+
+    def has_mask(self):
+        return any(
+            stroke.get("mode") == "include" and
+            (stroke.get("points") or stroke.get("region_png"))
+            for stroke in self._strokes)
+
+    def _magic_region(self, point):
+        """Return one connected perceptually similar colour region."""
+        if self._image.isNull():
+            return None
+        rgb = self.rgb_array()
+        if rgb is None:
+            return None
+        height, width = rgb.shape[:2]
+        x = max(0, min(width - 1, round(float(point[0]) * (width - 1))))
+        y = max(0, min(height - 1, round(float(point[1]) * (height - 1))))
+        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+        seed = lab[y, x].astype(np.int16)
+        tolerance = int(round(self._magic_tolerance))
+        lower = np.clip(seed - tolerance, 0, 255).astype(np.uint8)
+        upper = np.clip(seed + tolerance, 0, 255).astype(np.uint8)
+        similar = (cv2.inRange(lab, lower, upper) > 0).astype(np.uint8)
+        if not similar[y, x]:
+            return None
+        flood_mask = np.zeros((height + 2, width + 2), dtype=np.uint8)
+        cv2.floodFill(
+            similar, flood_mask, (x, y), 1,
+            flags=(8 | cv2.FLOODFILL_MASK_ONLY | (255 << 8)))
+        region = flood_mask[1:-1, 1:-1]
+        # Remove isolated compression speckles while preserving narrow object
+        # edges and transparent-looking gaps inside the selected region.
+        kernel = np.ones((3, 3), dtype=np.uint8)
+        region = cv2.morphologyEx(region, cv2.MORPH_CLOSE, kernel)
+        self._last_magic_region = region
+        if int(np.count_nonzero(region)) < 4:
+            return None
+        ok, encoded = cv2.imencode(".png", region)
+        if not ok:
+            return None
+        return {
+            "mode": "include",
+            "region_png": base64.b64encode(encoded.tobytes()).decode("ascii"),
+        }
+
+    def _apply_coverage_segment(self, first, second=None, mode="include"):
+        """Update the live mask and report whether this stroke changed it."""
+        if self._image.isNull() or not self._coverage_mask.size:
+            return True
+        height, width = self._coverage_mask.shape[:2]
+        short_side = max(1, min(width, height))
+        thickness = max(2, int(round(self._radius * short_side * 2.0)))
+
+        def pixel(point):
+            return (
+                max(0, min(width - 1, round(float(point[0]) * (width - 1)))),
+                max(0, min(height - 1, round(float(point[1]) * (height - 1)))),
+            )
+
+        start = pixel(first)
+        end = pixel(second if second is not None else first)
+        padding = thickness // 2 + 2
+        x0 = max(0, min(start[0], end[0]) - padding)
+        x1 = min(width, max(start[0], end[0]) + padding + 1)
+        y0 = max(0, min(start[1], end[1]) - padding)
+        y1 = min(height, max(start[1], end[1]) + padding + 1)
+        before = int(np.count_nonzero(self._coverage_mask[y0:y1, x0:x1]))
+        color = 0 if mode == "erase" else 255
+        if second is None:
+            cv2.circle(
+                self._coverage_mask, start, max(1, thickness // 2),
+                color, -1, lineType=cv2.LINE_8)
+        else:
+            cv2.line(
+                self._coverage_mask, start, end, color, thickness,
+                lineType=cv2.LINE_8)
+        after = int(np.count_nonzero(self._coverage_mask[y0:y1, x0:x1]))
+        return before != after
+
+    def add_detected_face(self, box):
+        """Add one head-and-hair region produced by a face detector."""
+        if self._image.isNull() or len(box or ()) != 4:
+            return False
+        width, height = self._image.width(), self._image.height()
+        x1, y1, x2, y2 = [float(value) for value in box]
+        face_width = max(1.0, x2 - x1)
+        face_height = max(1.0, y2 - y1)
+        left = max(0, int(round(x1 - .28 * face_width)))
+        right = min(width - 1, int(round(x2 + .28 * face_width)))
+        top = max(0, int(round(y1 - .55 * face_height)))
+        bottom = min(height - 1, int(round(y2 + .18 * face_height)))
+        if right <= left or bottom <= top:
+            return False
+        region = np.zeros((height, width), dtype=np.uint8)
+        center = ((left + right) // 2, (top + bottom) // 2)
+        axes = (max(1, (right - left) // 2),
+                max(1, (bottom - top) // 2))
+        cv2.ellipse(region, center, axes, 0, 0, 360, 255, -1,
+                    lineType=cv2.LINE_AA)
+        changed = np.any((region >= 128) & (self._coverage_mask < 128))
+        if not changed:
+            return False
+        ok, encoded = cv2.imencode(".png", region)
+        if not ok:
+            return False
+        self._strokes.append({
+            "mode": "include",
+            "region_png": base64.b64encode(encoded.tobytes()).decode("ascii"),
+            "source": "face_detector",
+        })
+        self._coverage_mask[region >= 128] = 255
+        self.update()
+        return True
+
+    def _image_rect(self):
+        if self._image.isNull():
+            return QRectF()
+        available = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        scale = min(
+            available.width() / self._image.width(),
+            available.height() / self._image.height())
+        width = self._image.width() * scale
+        height = self._image.height() * scale
+        return QRectF(
+            available.center().x() - width / 2,
+            available.center().y() - height / 2,
+            width, height)
+
+    def _normalized_point(self, position):
+        target = self._image_rect()
+        if target.isEmpty() or not target.contains(position):
+            return None
+        return [
+            max(0.0, min(1.0, (position.x() - target.left()) / target.width())),
+            max(0.0, min(1.0, (position.y() - target.top()) / target.height())),
+        ]
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return super().mousePressEvent(event)
+        point = self._normalized_point(event.position())
+        if point is None:
+            return
+        if self._tool == "magic":
+            self._last_magic_region = None
+            region = self._magic_region(point)
+            selected = self._last_magic_region
+            changed = bool(
+                selected is not None and np.any(
+                    (selected >= 128) & (self._coverage_mask < 128)))
+            if region is not None and changed:
+                self._strokes.append(region)
+                self._coverage_mask[selected >= 128] = 255
+                self.update()
+            return
+        self._active_stroke = {
+            "mode": self._tool,
+            "radius": round(self._radius, 5),
+            "points": [point],
+        }
+        self._strokes.append(self._active_stroke)
+        self._active_stroke_changed = self._apply_coverage_segment(
+            point, mode=self._tool)
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._active_stroke is None:
+            return super().mouseMoveEvent(event)
+        point = self._normalized_point(event.position())
+        if point is not None:
+            previous = self._active_stroke["points"][-1]
+            if abs(point[0] - previous[0]) + abs(point[1] - previous[1]) >= .002:
+                self._active_stroke["points"].append(point)
+                self._active_stroke_changed = (
+                    self._apply_coverage_segment(
+                        previous, point, self._tool) or
+                    self._active_stroke_changed)
+                self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            if (self._active_stroke is not None and
+                    not self._active_stroke_changed and self._strokes and
+                    self._strokes[-1] is self._active_stroke):
+                self._strokes.pop()
+            self._active_stroke = None
+            self._active_stroke_changed = False
+            self.update()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#111315"))
+        if self._image.isNull():
+            painter.setPen(QColor(TEXT_MUTED))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                             "Reference frame unavailable")
+            return
+        target = self._image_rect()
+        painter.drawImage(target, self._image)
+        overlay = QImage(
+            self._image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        overlay.fill(Qt.GlobalColor.transparent)
+        mask_painter = QPainter(overlay)
+        mask_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        short_side = min(self._image.width(), self._image.height())
+        for stroke in self._strokes:
+            encoded_region = stroke.get("region_png")
+            if encoded_region:
+                try:
+                    cache_key = str(encoded_region)
+                    region_image = self._region_overlay_cache.get(cache_key)
+                    if region_image is None:
+                        raw = base64.b64decode(cache_key, validate=True)
+                        region = cv2.imdecode(
+                            np.frombuffer(raw, dtype=np.uint8),
+                            cv2.IMREAD_GRAYSCALE)
+                        if region is None or not region.size:
+                            continue
+                        region = cv2.resize(
+                            region,
+                            (overlay.width(), overlay.height()),
+                            interpolation=cv2.INTER_NEAREST)
+                        rgba = np.empty(
+                            (region.shape[0], region.shape[1], 4),
+                            dtype=np.uint8)
+                        rgba[:, :, :3] = (243, 212, 95)
+                        rgba[:, :, 3] = np.round(
+                            region.astype(np.float32) * (118.0 / 255.0)
+                        ).astype(np.uint8)
+                        region_image = QImage(
+                            rgba.data, rgba.shape[1], rgba.shape[0],
+                            rgba.strides[0],
+                            QImage.Format.Format_RGBA8888).copy()
+                        self._region_overlay_cache[cache_key] = region_image
+                        while len(self._region_overlay_cache) > 8:
+                            self._region_overlay_cache.popitem(last=False)
+                    else:
+                        self._region_overlay_cache.move_to_end(cache_key)
+                    if not region_image.isNull():
+                        mask_painter.setCompositionMode(
+                            QPainter.CompositionMode.CompositionMode_SourceOver)
+                        mask_painter.drawImage(overlay.rect(), region_image)
+                except (ValueError, TypeError):
+                    pass
+                continue
+            points = stroke.get("points") or []
+            if not points:
+                continue
+            erase = stroke.get("mode") == "erase"
+            mask_painter.setCompositionMode(
+                QPainter.CompositionMode.CompositionMode_Clear if erase else
+                QPainter.CompositionMode.CompositionMode_SourceOver)
+            color = QColor(0, 0, 0, 255) if erase else QColor(243, 212, 95, 118)
+            pen = QPen(
+                color,
+                max(2.0, float(stroke.get("radius") or .035) * short_side * 2),
+                Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin)
+            mask_painter.setPen(pen)
+            path = QPainterPath(QPointF(
+                points[0][0] * self._image.width(),
+                points[0][1] * self._image.height()))
+            if len(points) == 1:
+                path.lineTo(path.currentPosition() + QPointF(.01, .01))
+            else:
+                for point in points[1:]:
+                    path.lineTo(
+                        point[0] * self._image.width(),
+                        point[1] * self._image.height())
+            mask_painter.drawPath(path)
+        mask_painter.end()
+        painter.drawImage(target, overlay)
+        painter.setPen(QPen(QColor("#555a62"), 1))
+        painter.drawRect(target)
+
+
+class FaceMaskDetectionTask(QThread):
+    """Find the most evident face without ever blocking the mask editor."""
+
+    completed = Signal(object)
+
+    def __init__(self, rgb):
+        super().__init__()
+        self.rgb = np.asarray(rgb, dtype=np.uint8).copy()
+
+    @staticmethod
+    def _best_box(boxes, width, height):
+        if not boxes:
+            return None
+        cx, cy = width * .5, height * .5
+        scored = []
+        for box, confidence in boxes:
+            x1, y1, x2, y2 = [float(value) for value in box]
+            area = max(1.0, (x2 - x1) * (y2 - y1))
+            box_cx, box_cy = (x1 + x2) * .5, (y1 + y2) * .5
+            distance = math.hypot(
+                (box_cx - cx) / max(width, 1),
+                (box_cy - cy) / max(height, 1))
+            centrality = max(.65, 1.0 - .45 * distance)
+            scored.append((area * max(.1, float(confidence)) * centrality,
+                           (x1, y1, x2, y2)))
+        return max(scored, key=lambda item: item[0])[1]
+
+    def run(self):
+        box = None
+        try:
+            bgr = cv2.cvtColor(self.rgb, cv2.COLOR_RGB2BGR)
+            boxes = []
+            yolo = (runtime_shared._ensure_yolo()
+                    if runtime_shared._ensure_torch() else None)
+            if (yolo is not None and
+                    os.path.isfile(runtime_shared.MODEL_FILE)):
+                model = yolo(runtime_shared.MODEL_FILE)
+                result = model.predict(
+                    bgr, conf=.28, iou=.45, imgsz=640, device="cpu",
+                    verbose=False)[0]
+                for index, value in enumerate(result.boxes.xyxy):
+                    confidence = float(result.boxes.conf[index].item())
+                    boxes.append((
+                        value.detach().cpu().numpy().reshape(-1)[:4],
+                        confidence))
+            if not boxes:
+                cascade_path = os.path.join(
+                    cv2.data.haarcascades,
+                    "haarcascade_frontalface_default.xml")
+                cascade = cv2.CascadeClassifier(cascade_path)
+                gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                detected = cascade.detectMultiScale(
+                    gray, scaleFactor=1.1, minNeighbors=5,
+                    minSize=(28, 28))
+                boxes = [((x, y, x + w, y + h), 1.0)
+                         for x, y, w, h in detected]
+            box = self._best_box(boxes, bgr.shape[1], bgr.shape[0])
+        except Exception:
+            box = None
+        self.completed.emit(box)
+
+
+_FACE_MASK_TASKS = set()
+
+
+class ReferenceMaskDialog(QDialog):
+    """Create one mask associated with an image or a video timestamp."""
+
+    def __init__(self, reference, parent=None, existing_mask=None,
+                 focus="scene"):
+        super().__init__(parent)
+        self.reference = str(reference)
+        self._existing_mask = (copy.deepcopy(existing_mask)
+                               if isinstance(existing_mask, dict) else None)
+        self._focus = "face" if focus == "face" else "scene"
+        self.setObjectName("referenceMaskDialog")
+        self.setWindowTitle(
+            "Edit reference mask" if self._existing_mask else
+            "Add reference mask")
+        self.setModal(True)
+        self.setMinimumWidth(700)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(11)
+
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        icon = QLabel()
+        icon.setPixmap(qta.icon(
+            "fa6s.object-group", color="#4295dd", scale_factor=.92
+        ).pixmap(QSize(38, 38)))
+        icon.setFixedSize(42, 42)
+        header.addWidget(icon, 0, Qt.AlignmentFlag.AlignTop)
+        copy_layout = QVBoxLayout()
+        copy_layout.setSpacing(3)
+        title = QLabel(
+            "Paint the face to prioritize" if self._focus == "face" else
+            "Paint the object or area to find")
+        title.setStyleSheet("font-size:12px; font-weight:700; color:#f3f4f6;")
+        purpose = (
+            "Highlight the intended face when this image contains multiple "
+            "people." if self._focus == "face" else
+            "Paint manually or use Magic Wand to select a connected colour region.")
+        self.description = QLabel(
+            f"{Path(self.reference).name}\n{purpose} Use Erase to correct it.")
+        self.description.setObjectName("muted")
+        self.description.setWordWrap(True)
+        # Auto face detection updates this copy asynchronously. Reserve a
+        # stable three-line region so status text never moves the canvas or
+        # tool row while the user is editing.
+        self.description.setFixedHeight(
+            self.description.fontMetrics().lineSpacing() * 3 + 2)
+        copy_layout.addWidget(title)
+        copy_layout.addWidget(self.description)
+        header.addLayout(copy_layout, 1)
+        layout.addLayout(header)
+
+        self.canvas = ReferenceMaskCanvas()
+        layout.addWidget(self.canvas, 1)
+
+        self._is_video = Path(self.reference).suffix.lower() in {
+            ".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
+        self._duration = 0.0
+        self._seconds = 0.0
+        if self._is_video:
+            try:
+                self._duration = float(probe_video_timing(self.reference).duration)
+            except Exception:
+                self._duration = 0.0
+            time_row = QHBoxLayout()
+            time_row.setSpacing(8)
+            time_icon = QLabel()
+            time_icon.setPixmap(qta.icon(
+                "fa6s.clock", color="#aab2bd").pixmap(QSize(15, 15)))
+            time_row.addWidget(time_icon)
+            self.time_slider = QSlider(Qt.Orientation.Horizontal)
+            self.time_slider.setObjectName("maskTimeSlider")
+            self.time_slider.setRange(0, max(1, round(self._duration * 1000)))
+            initial_seconds = (
+                float(self._existing_mask.get("seconds") or 0.0)
+                if self._existing_mask else self._duration * .5)
+            self.time_slider.setValue(round(max(
+                0.0, min(self._duration, initial_seconds)) * 1000))
+            self.time_label = QLabel()
+            self.time_label.setObjectName("muted")
+            self.time_label.setMinimumWidth(82)
+            self.time_slider.valueChanged.connect(self._update_time_label)
+            self.time_slider.sliderReleased.connect(self._load_video_frame)
+            time_row.addWidget(self.time_slider, 1)
+            time_row.addWidget(self.time_label)
+            layout.addLayout(time_row)
+
+        tools = QHBoxLayout()
+        tools.setSpacing(7)
+        self.paint_button = QPushButton("Paint")
+        self.paint_button.setIcon(qta.icon("fa6s.paintbrush", color="#f3d45f"))
+        self.paint_button.setCheckable(True)
+        self.paint_button.setChecked(True)
+        self.magic_button = QPushButton("Magic Wand")
+        self.magic_button.setIcon(qta.icon(
+            "fa6s.wand-magic-sparkles", color="#f3d45f"))
+        self.magic_button.setCheckable(True)
+        self.erase_button = QPushButton("Erase")
+        self.erase_button.setIcon(qta.icon("fa6s.eraser", color="#dbe1e8"))
+        self.erase_button.setCheckable(True)
+        self.auto_face_button = QPushButton("Auto")
+        self.auto_face_button.setIcon(qta.icon(
+            "fa6s.user-check", color="#68b5f1"))
+        self.auto_face_button.setVisible(self._focus == "face")
+        self.auto_face_button.clicked.connect(self._start_face_mask_detection)
+        tool_group = QButtonGroup(self)
+        tool_group.setExclusive(True)
+        tool_group.addButton(self.paint_button)
+        tool_group.addButton(self.magic_button)
+        tool_group.addButton(self.erase_button)
+        self.paint_button.clicked.connect(
+            lambda: self._select_mask_tool("include"))
+        self.magic_button.clicked.connect(
+            lambda: self._select_mask_tool("magic"))
+        self.erase_button.clicked.connect(
+            lambda: self._select_mask_tool("erase"))
+        clear_button = QPushButton("Clear")
+        clear_button.setIcon(qta.icon("fa6s.trash", color="#d26a73"))
+        clear_button.clicked.connect(self.canvas.clear_mask)
+        tools.addWidget(self.paint_button)
+        tools.addWidget(self.magic_button)
+        tools.addWidget(self.erase_button)
+        tools.addWidget(self.auto_face_button)
+        tools.addWidget(clear_button)
+        tools.addStretch(1)
+        self.tool_parameter_label = QLabel("Brush")
+        self.tool_parameter_label.setObjectName("muted")
+        self.tool_parameter_slider = QSlider(Qt.Orientation.Horizontal)
+        self.tool_parameter_slider.setObjectName("maskBrushSlider")
+        self.tool_parameter_slider.setRange(1, 10)
+        self.tool_parameter_slider.setValue(4)
+        self.tool_parameter_slider.setFixedWidth(110)
+        self.tool_parameter_slider.valueChanged.connect(
+            self._mask_tool_parameter_changed)
+        self._brush_value = 4
+        self._magic_value = 28
+        self._mask_tool_parameter_changed(self._brush_value)
+        tools.addWidget(self.tool_parameter_label)
+        tools.addWidget(self.tool_parameter_slider)
+        layout.addLayout(tools)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok |
+            QDialogButtonBox.StandardButton.Cancel)
+        ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok_button.setText(
+            "Apply changes" if self._existing_mask else "Add mask")
+        ok_button.setIcon(qta.icon(
+            "fa6s.check" if self._existing_mask else "fa6s.plus",
+            color="#ffffff"))
+        ok_button.setObjectName("primary")
+        buttons.accepted.connect(self._accept_mask)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        if self._is_video:
+            self._update_time_label()
+            self._load_video_frame()
+        else:
+            self._load_image()
+        if self._existing_mask:
+            self.canvas.set_strokes(self._existing_mask.get("strokes") or [])
+
+    def _start_face_mask_detection(self):
+        rgb = self.canvas.rgb_array()
+        if (rgb is None or not self.auto_face_button.isVisible() or
+                not self.auto_face_button.isEnabled()):
+            return
+        self.auto_face_button.setEnabled(False)
+        self.description.setText(
+            f"{Path(self.reference).name}\nDetecting the most evident face… "
+            "You can continue editing while this runs.")
+        task = FaceMaskDetectionTask(rgb)
+        _FACE_MASK_TASKS.add(task)
+
+        def completed(box):
+            if box is not None:
+                added = self.canvas.add_detected_face(box)
+                self.description.setText(
+                    f"{Path(self.reference).name}\nThe most evident face was "
+                    + ("selected automatically. " if added else
+                       "already covered by the current mask. ") +
+                    "Use Erase, Paint, Magic Wand, or Clear to adjust it.")
+            else:
+                self.description.setText(
+                    f"{Path(self.reference).name}\nNo clear face was selected "
+                    "automatically. Paint it manually or use Magic Wand.")
+
+        def cleanup():
+            _FACE_MASK_TASKS.discard(task)
+            try:
+                self.auto_face_button.setEnabled(True)
+            except RuntimeError:
+                pass
+            task.deleteLater()
+
+        task.completed.connect(completed)
+        task.finished.connect(cleanup)
+        task.start()
+
+    def _select_mask_tool(self, tool):
+        previous = self.canvas._tool
+        if previous == "magic":
+            self._magic_value = self.tool_parameter_slider.value()
+        elif previous in {"include", "erase"}:
+            self._brush_value = self.tool_parameter_slider.value()
+        self.canvas.set_tool(tool)
+        self.tool_parameter_slider.blockSignals(True)
+        if tool == "magic":
+            self.tool_parameter_label.setText("Tolerance")
+            self.tool_parameter_slider.setRange(3, 80)
+            self.tool_parameter_slider.setValue(self._magic_value)
+        else:
+            self.tool_parameter_label.setText("Brush")
+            self.tool_parameter_slider.setRange(1, 10)
+            self.tool_parameter_slider.setValue(self._brush_value)
+        self.tool_parameter_slider.blockSignals(False)
+        self._mask_tool_parameter_changed(
+            self.tool_parameter_slider.value())
+
+    def _mask_tool_parameter_changed(self, value):
+        if self.canvas._tool == "magic":
+            self._magic_value = int(value)
+            self.canvas.set_magic_tolerance(value)
+        else:
+            self._brush_value = int(value)
+            self.canvas.set_radius(.012 + value * .007)
+
+    def _load_image(self):
+        try:
+            with Image.open(self.reference) as image:
+                self.canvas.set_pil_image(image.copy())
+        except Exception:
+            self.canvas.set_pil_image(Image.new("RGB", (640, 360), "black"))
+
+    def _update_time_label(self):
+        self._seconds = self.time_slider.value() / 1000.0
+        minutes, seconds = divmod(self._seconds, 60.0)
+        self.time_label.setText(f"{int(minutes):02d}:{seconds:05.2f}")
+
+    def _load_video_frame(self):
+        self._update_time_label()
+        frame = None
+        capture = cv2.VideoCapture(self.reference)
+        try:
+            capture.set(cv2.CAP_PROP_POS_MSEC, self._seconds * 1000.0)
+            ok, decoded = capture.read()
+            if ok and decoded is not None:
+                frame = Image.fromarray(cv2.cvtColor(decoded, cv2.COLOR_BGR2RGB))
+        finally:
+            capture.release()
+        if frame is None:
+            frame = preview_frame_with_ffmpeg(self.reference, self._seconds)
+        if frame is not None:
+            self.canvas.set_pil_image(frame)
+            self.canvas.clear_mask()
+
+    def _accept_mask(self):
+        if not self.canvas.has_mask():
+            QMessageBox.warning(
+                self, "Mask is empty",
+                "Paint at least one object or area before adding the mask.")
+            return
+        self.accept()
+
+    def mask_data(self):
+        return {
+            "mask_id": (str(self._existing_mask.get("mask_id") or "")
+                        if self._existing_mask else "") or uuid.uuid4().hex,
+            "source": os.path.normpath(self.reference),
+            "seconds": round(float(self._seconds), 6),
+            "strokes": self.canvas.strokes(),
+        }
+
+
+class SearchReferenceDialog(QDialog):
+    """Cumulative reference and mask manager using the app dialog pattern."""
+
+    FILTERS = {
+        "image": "Images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)",
+        "faces": "Face images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)",
+        "scene": ("Images and videos (*.png *.jpg *.jpeg *.bmp *.webp "
+                  "*.tif *.tiff *.mp4 *.mkv *.mov *.avi *.webm *.m4v)"),
+    }
+    VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
+
+    def __init__(self, action, references, masks, media_path, parent=None):
+        super().__init__(parent)
+        self.action = str(action)
+        self.references = list(dict.fromkeys(
+            os.path.normpath(path) for path in references
+            if path and os.path.isfile(path)))
+        reference_keys = {
+            os.path.normcase(os.path.normpath(path))
+            for path in self.references
+        }
+        self.masks = [copy.deepcopy(mask) for mask in masks
+                      if isinstance(mask, dict) and
+                      os.path.normcase(os.path.normpath(
+                          str(mask.get("source") or ""))) in reference_keys]
+        self.media_path = str(media_path)
+        self.setObjectName("searchReferenceDialog")
+        self.setWindowTitle("Search references")
+        self.setModal(True)
+        self.setMinimumWidth(540)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(12)
+
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        icon = QLabel()
+        icon.setPixmap(qta.icon(
+            "fa6s.layer-group", color="#4295dd", scale_factor=.92
+        ).pixmap(QSize(38, 38)))
+        icon.setFixedSize(42, 42)
+        header.addWidget(icon, 0, Qt.AlignmentFlag.AlignTop)
+        copy_layout = QVBoxLayout()
+        copy_layout.setSpacing(3)
+        title = QLabel({
+            "scene": "Choose one or more scenes to find",
+            "image": "Choose one or more images to find",
+            "faces": "Choose one or more faces to find",
+        }.get(self.action, "Choose search references"))
+        title.setStyleSheet("font-size:12px; font-weight:700; color:#f3f4f6;")
+        description = QLabel(
+            "References are cumulative. Add varied examples to improve the search.")
+        description.setObjectName("muted")
+        description.setWordWrap(True)
+        copy_layout.addWidget(title)
+        copy_layout.addWidget(description)
+        header.addLayout(copy_layout, 1)
+        layout.addLayout(header)
+
+        self.summary = QLabel()
+        self.summary.setObjectName("muted")
+        layout.addWidget(self.summary)
+        self.reference_list = QListWidget()
+        self.reference_list.setObjectName("searchReferenceList")
+        self.reference_list.setIconSize(QSize(14, 14))
+        self.reference_list.setSpacing(0)
+        self.reference_list.setMinimumHeight(150)
+        layout.addWidget(self.reference_list)
+
+        reference_buttons = QHBoxLayout()
+        reference_buttons.setSpacing(7)
+        self.add_files_button = QPushButton(
+            "Add images / videos" if self.action == "scene" else "Add files")
+        self.add_files_button.setIcon(qta.icon(
+            "fa6s.file-circle-plus", color="#ffffff"))
+        self.add_files_button.setObjectName("primary")
+        self.remove_file_button = QPushButton("Remove")
+        self.remove_file_button.setIcon(qta.icon(
+            "fa6s.trash", color="#d26a73"))
+        reference_buttons.addWidget(self.add_files_button)
+        reference_buttons.addWidget(self.remove_file_button)
+        reference_buttons.addStretch(1)
+        layout.addLayout(reference_buttons)
+
+        self.mask_list = None
+        self.add_mask_button = None
+        self.remove_mask_button = None
+        if self.action in {"scene", "faces"}:
+            mask_title = QLabel(
+                "Face focus masks" if self.action == "faces" else "Masks")
+            mask_title.setStyleSheet(
+                "font-size:11px; font-weight:700; color:#e5e7eb;")
+            layout.addWidget(mask_title)
+            self.mask_list = QListWidget()
+            self.mask_list.setObjectName("searchReferenceList")
+            self.mask_list.setIconSize(QSize(14, 14))
+            self.mask_list.setSpacing(0)
+            self.mask_list.setMinimumHeight(86)
+            layout.addWidget(self.mask_list)
+            mask_buttons = QHBoxLayout()
+            mask_buttons.setSpacing(7)
+            self.add_mask_button = QPushButton("Add mask")
+            self.add_mask_button.setIcon(qta.icon(
+                "fa6s.paintbrush", color="#f3d45f"))
+            self.remove_mask_button = QPushButton("Remove mask")
+            self.remove_mask_button.setIcon(qta.icon(
+                "fa6s.trash", color="#d26a73"))
+            mask_buttons.addWidget(self.add_mask_button)
+            mask_buttons.addWidget(self.remove_mask_button)
+            mask_buttons.addStretch(1)
+            layout.addLayout(mask_buttons)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok |
+            QDialogButtonBox.StandardButton.Cancel)
+        done = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        done.setText("Done")
+        done.setIcon(qta.icon("fa6s.check", color="#ffffff"))
+        done.setObjectName("primary")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.add_files_button.clicked.connect(self._browse_files)
+        self.remove_file_button.clicked.connect(self._remove_reference)
+        self.reference_list.currentItemChanged.connect(
+            lambda _current, _previous: self._refresh_masks())
+        if self.add_mask_button is not None:
+            self.add_mask_button.clicked.connect(self._create_mask)
+            self.remove_mask_button.clicked.connect(self._remove_mask)
+            self.mask_list.currentItemChanged.connect(
+                lambda current, _previous:
+                self.remove_mask_button.setEnabled(current is not None))
+            self.mask_list.itemDoubleClicked.connect(self._edit_mask)
+        self._refresh_references()
+
+    def _selected_reference(self):
+        item = self.reference_list.currentItem()
+        return str(item.data(Qt.ItemDataRole.UserRole) or "") if item else ""
+
+    def _masks_for(self, path):
+        normalized = os.path.normcase(os.path.normpath(path))
+        return [
+            mask for mask in self.masks if isinstance(mask, dict) and
+            os.path.normcase(os.path.normpath(
+                str(mask.get("source") or ""))) == normalized
+        ]
+
+    def _refresh_masks(self):
+        if self.mask_list is None:
+            return
+        self.mask_list.clear()
+        path = self._selected_reference()
+        for index, mask in enumerate(self._masks_for(path), 1):
+            mask_id = str(mask.get("mask_id") or "") or uuid.uuid4().hex
+            mask["mask_id"] = mask_id
+            seconds = float(mask.get("seconds") or 0.0)
+            suffix = ""
+            if Path(path).suffix.lower() in self.VIDEO_EXTENSIONS:
+                minutes, remainder = divmod(seconds, 60.0)
+                suffix = f" · {int(minutes):02d}:{remainder:05.2f}"
+            item = QListWidgetItem(f"Mask {index}{suffix}")
+            item.setIcon(qta.icon("fa6s.object-group", color="#f3d45f"))
+            item.setData(Qt.ItemDataRole.UserRole, mask_id)
+            item.setToolTip("Double-click to edit this mask")
+            self.mask_list.addItem(item)
+        self.add_mask_button.setEnabled(bool(path))
+        self.remove_mask_button.setEnabled(
+            self.mask_list.currentItem() is not None)
+
+    def _refresh_references(self, preferred=""):
+        self.reference_list.clear()
+        for path in self.references:
+            count = len(self._masks_for(path))
+            video = Path(path).suffix.lower() in self.VIDEO_EXTENSIONS
+            mask_text = (f" · {count} mask{'s' if count != 1 else ''}"
+                         if self.action in {"scene", "faces"} else "")
+            item = QListWidgetItem(
+                f"{Path(path).name}\n{'Video' if video else 'Image'}{mask_text}")
+            item.setIcon(qta.icon(
+                "fa6s.file-video" if video else "fa6s.file-image",
+                color="#68b5f1"))
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            item.setToolTip(path)
+            self.reference_list.addItem(item)
+            if preferred and os.path.normcase(path) == os.path.normcase(preferred):
+                self.reference_list.setCurrentItem(item)
+        if self.reference_list.currentItem() is None and self.reference_list.count():
+            self.reference_list.setCurrentRow(0)
+        self.summary.setText(
+            f"{len(self.references)} reference"
+            f"{'s' if len(self.references) != 1 else ''}"
+            + (f" · {len(self.masks)} mask{'s' if len(self.masks) != 1 else ''}"
+               if self.action in {"scene", "faces"} else ""))
+        self.remove_file_button.setEnabled(
+            self.reference_list.currentItem() is not None)
+        self._refresh_masks()
+
+    def _browse_files(self):
+        start = (os.path.dirname(self.references[0]) if self.references
+                 else os.path.dirname(self.media_path))
+        paths, _selected = QFileDialog.getOpenFileNames(
+            self, "Add search references", start, self.FILTERS[self.action])
+        added = [os.path.normpath(path) for path in paths
+                 if path and os.path.isfile(path)]
+        if added:
+            self.references[:] = list(dict.fromkeys(self.references + added))
+            self._refresh_references(added[-1])
+
+    def _remove_reference(self):
+        path = self._selected_reference()
+        if not path:
+            return
+        normalized = os.path.normcase(os.path.normpath(path))
+        self.references[:] = [
+            item for item in self.references
+            if os.path.normcase(os.path.normpath(item)) != normalized]
+        self.masks[:] = [
+            mask for mask in self.masks
+            if os.path.normcase(os.path.normpath(
+                str(mask.get("source") or ""))) != normalized
+        ]
+        self._refresh_references()
+
+    def _create_mask(self):
+        path = self._selected_reference()
+        if not path:
+            return
+        editor = ReferenceMaskDialog(
+            path, self, focus="face" if self.action == "faces" else "scene")
+        if editor.exec() == QDialog.DialogCode.Accepted:
+            self.masks.append(editor.mask_data())
+            self._refresh_references(path)
+
+    def _remove_mask(self):
+        if self.mask_list is None or self.mask_list.currentItem() is None:
+            return
+        mask_id = str(self.mask_list.currentItem().data(
+            Qt.ItemDataRole.UserRole) or "")
+        self.masks[:] = [mask for mask in self.masks
+                        if str(mask.get("mask_id") or "") != mask_id]
+        self._refresh_references(self._selected_reference())
+
+    def _edit_mask(self, item):
+        if item is None:
+            return
+        mask_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        index = next((
+            position for position, mask in enumerate(self.masks)
+            if str(mask.get("mask_id") or "") == mask_id
+        ), None)
+        if index is None:
+            return
+        existing = self.masks[index]
+        source = str(existing.get("source") or self._selected_reference())
+        if not source or not os.path.isfile(source):
+            QMessageBox.warning(
+                self, "Reference unavailable",
+                "The reference file used by this mask is no longer available.")
+            return
+        editor = ReferenceMaskDialog(
+            source, self, existing_mask=existing,
+            focus="face" if self.action == "faces" else "scene")
+        if editor.exec() == QDialog.DialogCode.Accepted:
+            self.masks[index] = editor.mask_data()
+            self._refresh_references(source)
 
 
 class ProgressAdapter:
@@ -5843,6 +6824,112 @@ class ScenespyApp(QMainWindow):
         QFrame#panel, QFrame#mediaPanel, QFrame#analysisPanel {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #323438, stop:1 #292b2f); border:1px solid #45484e; border-radius:10px; }}
         QFrame#mediaPanel {{ border-top-left-radius:0; }}
         QFrame#analysisPanel {{ border-top-right-radius:0; }}
+        QDialog#searchReferenceDialog,
+        QDialog#referenceMaskDialog,
+        QDialog#audioTrackDialog {{
+            background:qlineargradient(
+                x1:0,y1:0,x2:0,y2:1,
+                stop:0 #323438, stop:1 #292b2f);
+        }}
+        QDialog#searchReferenceDialog QDialogButtonBox,
+        QDialog#referenceMaskDialog QDialogButtonBox,
+        QDialog#audioTrackDialog QDialogButtonBox {{
+            background:transparent;
+            border:0;
+        }}
+        QDialog#audioTrackDialog QScrollArea#audioTrackChoicesScroll {{
+            background:#292b2f;
+            border-top:1px solid #151619;
+            border-left:1px solid #151619;
+            border-bottom:1px solid #4b4e54;
+            border-right:1px solid #4b4e54;
+            border-radius:7px;
+        }}
+        QDialog#audioTrackDialog QScrollArea#audioTrackChoicesScroll QWidget#qt_scrollarea_viewport,
+        QDialog#audioTrackDialog QWidget#audioTrackChoicesBody {{
+            background:#292b2f;
+            border:0;
+        }}
+        QDialog#audioTrackDialog QRadioButton {{
+            background:transparent;
+            border:0;
+        }}
+        QDialog#audioTrackDialog QRadioButton:hover {{
+            background:#353941;
+            border:0;
+            border-radius:0;
+        }}
+        QDialog#audioTrackDialog QRadioButton:checked {{
+            background:transparent;
+            border:0;
+        }}
+        QDialog#audioTrackDialog QRadioButton:checked:hover {{
+            background:#353941;
+            border:0;
+            border-radius:0;
+        }}
+        QDialog#audioTrackDialog QScrollArea#audioTrackChoicesScroll QScrollBar:vertical,
+        QDialog#audioTrackDialog QScrollArea#audioTrackChoicesScroll QWidget#qt_scrollarea_vcontainer {{
+            background:#292b2f;
+            border:0;
+        }}
+        QDialog#audioTrackDialog QScrollArea#audioTrackChoicesScroll QScrollBar::add-page:vertical,
+        QDialog#audioTrackDialog QScrollArea#audioTrackChoicesScroll QScrollBar::sub-page:vertical {{
+            background:transparent;
+            border:0;
+        }}
+        QDialog#audioTrackDialog QScrollArea#audioTrackChoicesScroll::corner {{
+            background:#292b2f;
+            border:0;
+        }}
+        QDialog#searchReferenceDialog QListWidget#searchReferenceList {{
+            background:#292b2f;
+            border-top:1px solid #151619;
+            border-left:1px solid #151619;
+            border-bottom:1px solid #4b4e54;
+            border-right:1px solid #4b4e54;
+            border-radius:7px;
+            padding:3px;
+            outline:0;
+        }}
+        QDialog#searchReferenceDialog QListWidget#searchReferenceList::item {{
+            color:#d1d5db;
+            font-size:9px;
+            padding:7px 6px;
+            border-radius:5px;
+            margin:1px;
+        }}
+        QDialog#searchReferenceDialog QListWidget#searchReferenceList::item:hover {{
+            background:#353941;
+            color:white;
+            border-radius:0;
+        }}
+        QDialog#searchReferenceDialog QListWidget#searchReferenceList::item:selected {{
+            background:#4a4e55;
+            color:white;
+            border-radius:0;
+        }}
+        QDialog#searchReferenceDialog QListWidget#searchReferenceList QScrollBar:vertical,
+        QDialog#searchReferenceDialog QListWidget#searchReferenceList QWidget#qt_scrollarea_vcontainer {{
+            background:#292b2f;
+            border:0;
+        }}
+        QDialog#searchReferenceDialog QListWidget#searchReferenceList QScrollBar:horizontal,
+        QDialog#searchReferenceDialog QListWidget#searchReferenceList QWidget#qt_scrollarea_hcontainer {{
+            background:#292b2f;
+            border:0;
+        }}
+        QDialog#searchReferenceDialog QListWidget#searchReferenceList QScrollBar::add-page:vertical,
+        QDialog#searchReferenceDialog QListWidget#searchReferenceList QScrollBar::sub-page:vertical,
+        QDialog#searchReferenceDialog QListWidget#searchReferenceList QScrollBar::add-page:horizontal,
+        QDialog#searchReferenceDialog QListWidget#searchReferenceList QScrollBar::sub-page:horizontal {{
+            background:transparent;
+            border:0;
+        }}
+        QDialog#searchReferenceDialog QListWidget#searchReferenceList::corner {{
+            background:#292b2f;
+            border:0;
+        }}
         QFrame#selectionCard {{
             background:#292b2f;
             border-top:1px solid #151619;
@@ -6008,6 +7095,72 @@ class ScenespyApp(QMainWindow):
         QSlider#targetVolumeSlider::add-page:vertical {{ background:#e28a3b; border:0; border-radius:2px; }}
         QSlider#targetVolumeSlider::handle:vertical {{ background:#f7d0aa; border:0; width:14px; height:14px; margin:0 -5px; border-radius:7px; }}
         QSlider#targetVolumeSlider::handle:vertical:hover {{ background:#ffe4ca; border:0; }}
+        QSlider#maskBrushSlider {{
+            background:transparent;
+            border:0;
+            padding:5px 0;
+        }}
+        QSlider#maskBrushSlider::groove:horizontal {{
+            height:4px;
+            background:#565b63;
+            border:0;
+            border-radius:2px;
+        }}
+        QSlider#maskBrushSlider::sub-page:horizontal {{
+            background:#f3d45f;
+            border:0;
+            border-radius:2px;
+        }}
+        QSlider#maskBrushSlider::add-page:horizontal {{
+            background:#565b63;
+            border:0;
+            border-radius:2px;
+        }}
+        QSlider#maskBrushSlider::handle:horizontal {{
+            background:#e5edf6;
+            border:0;
+            width:14px;
+            height:14px;
+            margin:-5px 0;
+            border-radius:7px;
+        }}
+        QSlider#maskBrushSlider::handle:horizontal:hover {{
+            background:white;
+            border:0;
+        }}
+        QSlider#maskTimeSlider {{
+            background:transparent;
+            border:0;
+            padding:5px 7px;
+        }}
+        QSlider#maskTimeSlider::groove:horizontal {{
+            height:4px;
+            background:#565b63;
+            border:0;
+            border-radius:2px;
+        }}
+        QSlider#maskTimeSlider::sub-page:horizontal {{
+            background:#2d8cff;
+            border:0;
+            border-radius:2px;
+        }}
+        QSlider#maskTimeSlider::add-page:horizontal {{
+            background:#565b63;
+            border:0;
+            border-radius:2px;
+        }}
+        QSlider#maskTimeSlider::handle:horizontal {{
+            background:#e5edf6;
+            border:0;
+            width:14px;
+            height:14px;
+            margin:-5px 0;
+            border-radius:7px;
+        }}
+        QSlider#maskTimeSlider::handle:horizontal:hover {{
+            background:white;
+            border:0;
+        }}
         QFrame#targetComparison {{ background:transparent; border:1px solid #f3d45f; border-radius:0; }}
         QWidget#targetComparisonHeader {{ background:rgba(37,40,44,220); border:0; }}
         QLabel#targetComparisonTitle {{ color:#f3d45f; background:transparent; border:0; font-size:9px; font-weight:700; }}
@@ -7458,24 +8611,51 @@ class ScenespyApp(QMainWindow):
                 not isinstance(selected, CutEvent) or
                 selected.event_id != event.event_id):
             return
-        self.selection_detail.setText(
-            f"Frame {event.frame}\nSource: {event.source}")
+        if not self._set_similar_scene_boundary_selection(event):
+            self.selection_detail.setText(
+                f"Frame {event.frame}\nSource: {event.source}")
         self._set_cut_time_editor(event)
 
-    def _sync_similar_scene_boundary(self, cut):
-        """Keep a manually edited scene-search cut and its result identical."""
+    def _similar_scene_boundary(self, cut):
         media = self.current_media
         if (not media or media.mode != "search" or
                 media.search_action != "scene" or
                 not isinstance(cut, CutEvent)):
-            return
+            return None, ""
         parts = str(cut.source or "").split(":")
         if len(parts) != 3 or parts[0] != "similar_scene":
-            return
-        _kind, event_id, edge = parts
-        result = next((
-            item for item in media.search_results
-            if item.event_id == event_id), None)
+            return None, ""
+        result = next((item for item in media.search_results
+                       if item.event_id == parts[1]), None)
+        return result, parts[2]
+
+    def _set_similar_scene_boundary_selection(self, cut):
+        result, edge = self._similar_scene_boundary(cut)
+        if result is None:
+            return False
+        media = self.current_media
+        start_seconds = media.seconds_for_frame(result.frame)
+        end_seconds = media.seconds_for_frame(result.end_frame)
+        marker_seconds = media.seconds_for_frame(cut.frame)
+        references = list(result.query_files or [result.query_file])
+        edge_name = "Start" if edge == "start" else "End"
+        self.selection_title.setText(f"Similar scene · {edge_name} marker")
+        self.selection_detail.setText(
+            f"Marker: {self._player_timecode(marker_seconds, media.duration)} "
+            f"· frame {cut.frame + 1}\n"
+            f"Scene: {self._player_timecode(start_seconds, media.duration)} – "
+            f"{self._player_timecode(end_seconds, media.duration)}\n"
+            f"Duration: {max(0.0, end_seconds - start_seconds):.3f} s\n"
+            f"Confidence: {result.confidence:.1%}\n"
+            f"Reference support: {len(references)} file(s) · "
+            f"{result.evidence_count} observation(s)\n"
+            f"Result: {result.rank}\n"
+            f"Status: {'Included' if result.enabled else 'Hidden'}")
+        return True
+
+    def _sync_similar_scene_boundary(self, cut):
+        """Keep a manually edited scene-search cut and its result identical."""
+        result, edge = ScenespyApp._similar_scene_boundary(self, cut)
         if result is None:
             return
         if edge == "start":
@@ -7629,6 +8809,8 @@ class ScenespyApp(QMainWindow):
             "cuts": copy.deepcopy(media.cuts),
             "faces": copy.deepcopy(media.faces),
             "search_results": copy.deepcopy(media.search_results),
+            "search_inputs": copy.deepcopy(media.search_inputs),
+            "search_masks": copy.deepcopy(media.search_masks),
             "excluded_segments": list(media.excluded_segments),
             "removed_segments": list(media.removed_segments),
             "exported": bool(media.exported),
@@ -7669,6 +8851,10 @@ class ScenespyApp(QMainWindow):
         media.cuts = copy.deepcopy(state["cuts"])
         media.faces = copy.deepcopy(state["faces"])
         media.search_results = copy.deepcopy(state.get("search_results", []))
+        media.search_inputs = copy.deepcopy(state.get(
+            "search_inputs", media.search_inputs))
+        media.search_masks = copy.deepcopy(state.get(
+            "search_masks", media.search_masks))
         media.excluded_segments = list(state["excluded_segments"])
         media.removed_segments = list(state["removed_segments"])
         media.exported = bool(state["exported"])
@@ -7680,6 +8866,7 @@ class ScenespyApp(QMainWindow):
         self.show_cut(None)
         self._invalidate_playback_face_index()
         self._refresh_transport_timeline()
+        self._refresh_search_input_field()
         self._refresh_media_metrics()
         self._refresh_media_item_states()
         self._refresh_action_button()
@@ -9426,13 +10613,26 @@ class ScenespyApp(QMainWindow):
                 end_seconds = self.current_media.seconds_for_frame(
                     event.end_frame)
                 references = event.query_files or [event.query_file]
+                peak_frame = max(event.frame, min(
+                    event.end_frame - 1,
+                    int(event.alternatives[0]["frame"])
+                    if event.alternatives else event.frame))
+                peak_seconds = self.current_media.seconds_for_frame(peak_frame)
+                reference_names = ", ".join(
+                    Path(path).name for path in references[:3])
+                if len(references) > 3:
+                    reference_names += f" (+{len(references) - 3})"
                 self.selection_title.setText("Similar scene")
                 self.selection_detail.setText(
                     f"Start: {self._player_timecode(seconds, self.current_media.duration)}\n"
                     f"End: {self._player_timecode(end_seconds, self.current_media.duration)}\n"
                     f"Duration: {max(0.0, end_seconds - seconds):.3f} s\n"
+                    f"Frames: {event.frame + 1} – {event.end_frame}\n"
+                    f"Strongest match: {self._player_timecode(peak_seconds, self.current_media.duration)} "
+                    f"· frame {peak_frame + 1}\n"
                     f"Confidence: {event.confidence:.1%}\n"
-                    f"Reference support: {len(references)} file(s) Â· "
+                    f"References: {reference_names}\n"
+                    f"Reference support: {len(references)} file(s) · "
                     f"{event.evidence_count} observation(s)\n"
                     f"Result: {event.rank}\n"
                     f"Status: {'Included' if event.enabled else 'Hidden'}")
@@ -9527,14 +10727,19 @@ class ScenespyApp(QMainWindow):
                 self.viewer_stack.setCurrentWidget(self.video)
                 self.video.show()
             seconds = self.current_media.seconds_for_frame(event.frame)
-            self.selection_title.setText("Cut marker")
-            self.selection_detail.setText(
-                f"Frame {event.frame}\nSource: {event.source}" +
-                (f"\nConfidence: {event.confidence:.1%}"
-                 if event.confidence is not None else ""))
+            similar_scene_boundary = (
+                self._set_similar_scene_boundary_selection(event))
+            if not similar_scene_boundary:
+                self.selection_title.setText("Cut marker")
+                self.selection_detail.setText(
+                    f"Frame {event.frame + 1}\nSource: {event.source}" +
+                    (f"\nConfidence: {event.confidence:.1%}"
+                     if event.confidence is not None else ""))
             self._set_cut_time_editor(event)
-            self.remove_button.setIcon(themed_icon("fa6s.trash"))
-            self.remove_button.setToolTip("Remove marker")
+            self.remove_button.setVisible(not similar_scene_boundary)
+            if not similar_scene_boundary:
+                self.remove_button.setIcon(themed_icon("fa6s.trash"))
+                self.remove_button.setToolTip("Remove marker")
             self.selection_preview.clear_source()
             self.selection_preview.hide()
         # Position the graphics playhead synchronously at the canonical frame.
@@ -9947,7 +11152,8 @@ class ScenespyApp(QMainWindow):
                 "fa6s.circle-check", color="#38c982", scale_factor=.92)
             message.setWindowTitle("AI features installed")
             message.setText(
-                "AI face detection is ready.\n"
+                "The AI Pack is ready for face detection, visual search, and "
+                "optional analysis improvements.\n"
                 "The requested analysis will now continue.")
         else:
             icon = qta.icon(
@@ -10007,7 +11213,7 @@ class ScenespyApp(QMainWindow):
                 QSize(38, 38)))
         progress.setWindowTitle("Installing AI features")
         progress.setText(
-            "Downloading and installing AI face detection dependencies.\n"
+            "Downloading and installing the recommended AI Pack.\n"
             "This may take several minutes and require up to 6 GB of disk space.")
         progress.setInformativeText(
             "Scenespy will automatically select the best runtime for this computer.")
@@ -10066,9 +11272,9 @@ class ScenespyApp(QMainWindow):
         confirmation.setIconPixmap(warning_icon.pixmap(QSize(38, 38)))
         confirmation.setWindowTitle("AI features are not installed")
         confirmation.setText(
-            "Face detection requires additional AI dependencies.\n"
-            "They were not installed with Scenespy and may require up to 6 GB "
-            "of disk space.")
+            "Detect Faces and Find Faces require the AI Pack.\n"
+            "It was not installed with Scenespy and may require up to 6 GB of "
+            "disk space. Other modes remain usable without it.")
         confirmation.setInformativeText(
             "Install them now? Scenespy will select the correct CPU, NVIDIA, "
             "or Apple runtime automatically. Allow up to 3 GB for CPU/Apple "
@@ -10147,8 +11353,17 @@ class ScenespyApp(QMainWindow):
         header.addLayout(copy_layout, 1)
         layout.addLayout(header)
 
-        choices = QFrame()
-        choices.setObjectName("selectionCard")
+        choices_scroll = QScrollArea()
+        choices_scroll.setObjectName("audioTrackChoicesScroll")
+        choices_scroll.setWidgetResizable(True)
+        choices_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        choices_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        choices_scroll.setFixedHeight(min(
+            260, max(74, len(tracks) * 48 + 14)))
+        choices = QWidget()
+        choices.setObjectName("audioTrackChoicesBody")
         choices_layout = QVBoxLayout(choices)
         choices_layout.setContentsMargins(8, 7, 8, 7)
         choices_layout.setSpacing(1)
@@ -10161,7 +11376,9 @@ class ScenespyApp(QMainWindow):
             radio.setChecked(index == selected)
             group.addButton(radio, index)
             choices_layout.addWidget(radio)
-        layout.addWidget(choices)
+        choices_layout.addStretch(1)
+        choices_scroll.setWidget(choices)
+        layout.addWidget(choices_scroll)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok |
@@ -10390,17 +11607,26 @@ class ScenespyApp(QMainWindow):
             if self.current_media else {}
         paths = list(inputs.get(action, [])) if isinstance(inputs, dict) else []
         valid = [path for path in paths if path and os.path.isfile(path)]
+        masks_by_action = getattr(self.current_media, "search_masks", {}) \
+            if self.current_media else {}
+        masks = (list(masks_by_action.get(action, []))
+                 if isinstance(masks_by_action, dict) else [])
+        valid_paths = {os.path.normcase(os.path.normpath(path)) for path in valid}
+        mask_count = sum(
+            os.path.normcase(os.path.normpath(str(mask.get("source") or "")))
+            in valid_paths for mask in masks if isinstance(mask, dict))
         selected = bool(valid)
-        selected_icon = "fa6s.file-video" if action == "scene" else "fa6s.file-image"
         self.search_file_button.setIcon(qta.icon(
-            selected_icon if selected else "fa6s.file",
-            color="#68b5f1" if selected else "#aab2bd"))
+            "fa6s.gear",
+            color=STATUS_SUCCESS_COLOR if selected else "#aab2bd"))
         if selected:
             names = ", ".join(Path(path).name for path in valid[:3])
             remainder = len(valid) - 3
             if remainder > 0:
                 names += f" (+{remainder})"
             tooltip = f"{len(valid)} selected: {names}"
+            if action in {"scene", "faces"}:
+                tooltip += f"\n{mask_count} mask{'s' if mask_count != 1 else ''}"
         else:
             tooltip = {
                 "image": "Choose one or more images to find",
@@ -10415,30 +11641,42 @@ class ScenespyApp(QMainWindow):
         if not media or self.task:
             return []
         action = str(self.search_action.currentData() or "image")
-        filters = {
-            "image": "Images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)",
-            "faces": "Face images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)",
-            "scene": ("Images and videos (*.png *.jpg *.jpeg *.bmp *.webp "
-                      "*.tif *.tiff *.mp4 *.mkv *.mov *.avi *.webm *.m4v)"),
-        }
         existing = getattr(media, "search_inputs", {})
-        current = list(existing.get(action, [])) if isinstance(existing, dict) else []
-        start = os.path.dirname(current[0]) if current else os.path.dirname(media.path)
-        paths, _selected = QFileDialog.getOpenFileNames(
-            self, "Choose search files", start, filters[action])
-        if not paths:
-            return []
-        clean = list(dict.fromkeys(
-            os.path.normpath(path) for path in paths if os.path.isfile(path)))
         if not isinstance(existing, dict):
             existing = {}
-        media.search_inputs = {**existing, action: clean}
+        masks_by_action = getattr(media, "search_masks", {})
+        if not isinstance(masks_by_action, dict):
+            masks_by_action = {}
+        dialog = SearchReferenceDialog(
+            action, existing.get(action, []),
+            masks_by_action.get(action, []), media.path, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return []
+        next_inputs = {**existing, action: list(dialog.references)}
+        next_masks = {
+            **masks_by_action, action: copy.deepcopy(dialog.masks),
+        }
+        if (next_inputs != media.search_inputs or
+                next_masks != media.search_masks):
+            self._push_undo_snapshot(
+                self._capture_timeline_state(media),
+                "Change search references")
+        media.search_inputs = {
+            **next_inputs,
+        }
+        media.search_masks = {
+            **next_masks,
+        }
         media.search_action = action
         self._refresh_search_input_field()
         self.statusBar().showMessage(
-            f"Search input · {len(clean)} file{'s' if len(clean) != 1 else ''}",
+            f"Search references · {len(dialog.references)} file"
+            f"{'s' if len(dialog.references) != 1 else ''}"
+            + (f" · {len(dialog.masks)} mask"
+               f"{'s' if len(dialog.masks) != 1 else ''}"
+               if action in {"scene", "faces"} else ""),
             5000)
-        return clean
+        return list(dialog.references)
 
     def _refresh_reconstruction_input_fields(self):
         if not hasattr(self, "reconstruction_source"):
@@ -10533,7 +11771,12 @@ class ScenespyApp(QMainWindow):
             if not selected_inputs:
                 selected_inputs = self._choose_search_inputs()
             reference = selected_inputs[0] if selected_inputs else ""
+            mask_store = getattr(media, "search_masks", {})
+            selected_masks = (copy.deepcopy(mask_store.get(action, []))
+                              if action in {"scene", "faces"} and
+                              isinstance(mask_store, dict) else [])
         else:
+            selected_masks = []
             reference = str(getattr(
                 media, "reconstruction_reference_path", "") or "")
             if not reference or not os.path.isfile(reference):
@@ -10601,6 +11844,14 @@ class ScenespyApp(QMainWindow):
                 label = "Matching target video"
                 task.pipeline_status.emit({
                     "stage": "match", "current": current, "total": total})
+            elif stage == "restoration_ai":
+                current = max(0, int(payload.get("current", 0)))
+                total = max(1, int(payload.get("total", 1)))
+                ratio = .55 + .06 * min(1.0, current / total)
+                label = "Validating difficult matches"
+                task.pipeline_status.emit({
+                    "stage": "restoration_ai", "current": current,
+                    "total": total})
             elif stage == "image_refine":
                 current = max(0, int(payload.get("current", 0)))
                 total = max(1, int(payload.get("total", 1)))
@@ -10617,6 +11868,14 @@ class ScenespyApp(QMainWindow):
                 task.pipeline_status.emit({
                     "stage": "image_scan", "seconds": seconds,
                     "duration": source_timing.duration})
+            elif stage == "image_ai":
+                current = max(0, int(payload.get("current", 0)))
+                total = max(1, int(payload.get("total", 1)))
+                ratio = .90 + .025 * min(1.0, current / total)
+                label = "Validating difficult image matches"
+                task.pipeline_status.emit({
+                    "stage": "image_ai", "current": current,
+                    "total": total})
             elif stage == "scene_reference":
                 current = max(0, int(payload.get("current", 0)))
                 total = max(1, int(payload.get("total", 1)))
@@ -10674,6 +11933,20 @@ class ScenespyApp(QMainWindow):
                     "stage": "scene_relation",
                     "current": int(payload.get("current", 0)),
                     "total": int(payload.get("total", 0))})
+            elif stage == "scene_object":
+                current = max(0, int(payload.get("current", 0)))
+                total = max(1, int(payload.get("total", 1)))
+                ratio = .90 + .035 * min(1.0, current / total)
+                label = "Matching object and shape variations"
+                task.pipeline_status.emit({
+                    "stage": "scene_object", "current": current,
+                    "total": total})
+            elif stage == "scene_object_fallback":
+                ratio = .93
+                label = "Object model unavailable - continuing"
+                task.pipeline_status.emit({
+                    "stage": "scene_object_fallback",
+                    "error": str(payload.get("error") or "")})
             elif stage == "scene_relation_fallback":
                 ratio = .93
                 label = "Composition model unavailable - continuing"
@@ -10720,7 +11993,8 @@ class ScenespyApp(QMainWindow):
                             face, FrameMap([(0, media.total_frames)],
                                            media.total_frames),
                             cache, engine._output_dir)),
-                    identity_images=selected_inputs)
+                    identity_images=selected_inputs,
+                    identity_masks=selected_masks)
                 task.register_cancel(engine.stop)
                 if not engine.run() or task.isInterruptionRequested():
                     return None
@@ -10752,8 +12026,18 @@ class ScenespyApp(QMainWindow):
                 if image is not None and preview_adapter.enabled:
                     task.preview.emit(image, float(_seconds))
 
+            scene_interval = 1.0
+            if search_mode and action == "scene":
+                # Short edits frequently contain sub-second shots. A fixed
+                # one-second grid can miss them completely, regardless of
+                # model quality. Preserve bounded work on long sources while
+                # giving short/medium sources enough temporal resolution.
+                if float(media.duration) <= 120.0:
+                    scene_interval = .25
+                elif float(media.duration) <= 600.0:
+                    scene_interval = .5
             engine = ReconstructionEngine(
-                source, sample_interval=1.0, cache_dir=index_cache,
+                source, sample_interval=scene_interval, cache_dir=index_cache,
                 stop_cb=task.isInterruptionRequested,
                 progress_cb=lambda payload: progress(task, payload),
                 preview_cb=publish_decoded_frame,
@@ -10803,7 +12087,8 @@ class ScenespyApp(QMainWindow):
                 engine.build_index()
                 if task.isInterruptionRequested():
                     return None
-                found = engine.find_similar_scenes(selected_inputs)
+                found = engine.find_similar_scenes(
+                    selected_inputs, masks=selected_masks)
                 if task.isInterruptionRequested():
                     return None
                 results = []
@@ -10933,7 +12218,11 @@ class ScenespyApp(QMainWindow):
                     stop_cb=task.isInterruptionRequested,
                     progress_cb=precision_progress,
                     preview_cb=publish_decoded_frame,
-                    preview_size=(640, 360))
+                    preview_size=(640, 360),
+                    acceleration=media.acceleration,
+                    # The coarse pass has already applied the bounded learned
+                    # verifier. Do not pay for the same target rows twice.
+                    enable_ai_assist=False)
                 precision_engine.build_index()
                 if task.isInterruptionRequested():
                     return None
@@ -11993,17 +13282,34 @@ class ScenespyApp(QMainWindow):
                 if task.isInterruptionRequested():
                     return None
                 output_dir = engine._cut_output_dir
+                export_records = {
+                    int(record.get("clip_number", 0)): record
+                    for record in getattr(engine, "_cut_scene_records", [])
+                }
                 records = []
                 for index, event in enumerate(results, 1):
                     start_seconds = media.seconds_for_frame(event.frame)
                     end_seconds = media.seconds_for_frame(event.end_frame)
+                    exported = export_records.get(index, {})
+                    output_file = str(exported.get("file") or
+                                      f"scene_{index}.mp4")
                     records.append({
                         "result_id": event.event_id,
                         "clip_number": index,
+                        "file": output_file,
+                        "file_size_bytes": exported.get("file_size_bytes"),
+                        "status": exported.get("status", "unknown"),
+                        "exported": bool(exported.get("exported", False)),
+                        "actual_duration": exported.get("actual_duration"),
+                        "acceleration": exported.get("acceleration"),
+                        "error_type": exported.get("error_type"),
+                        "error": exported.get("error"),
                         "start_frame": event.frame + 1,
                         "start_frame_zero_based": event.frame,
+                        "end_frame_inclusive": event.end_frame,
                         "end_frame_exclusive": event.end_frame + 1,
                         "end_frame_exclusive_zero_based": event.end_frame,
+                        "frame_count": max(0, event.end_frame - event.frame),
                         "start_seconds": start_seconds,
                         "end_seconds": end_seconds,
                         "duration": max(0.0, end_seconds - start_seconds),
@@ -12013,20 +13319,96 @@ class ScenespyApp(QMainWindow):
                         "reference_files": list(
                             event.query_files or [event.query_file]),
                     })
+                exported_count = sum(record["exported"] for record in records)
+                failed_count = len(records) - exported_count
+                files_present = all(
+                    (not record["exported"] or
+                     Path(output_dir, record["file"]).is_file())
+                    for record in records)
+                ranges_valid = all(
+                    0 <= int(event.frame) < int(event.end_frame) <=
+                    media.total_frames for event in results)
+                durations_valid = all(
+                    (not record["exported"] or
+                     float(record["actual_duration"] or 0.0) > 0.0)
+                    for record in records)
+                issues = []
+                if failed_count:
+                    issues.append(
+                        f"{failed_count} scene clip(s) could not be exported")
+                if not files_present:
+                    issues.append("One or more exported video files are missing")
+                if not ranges_valid:
+                    issues.append("One or more scene ranges are invalid")
+                if not durations_valid:
+                    issues.append("One or more exported durations are invalid")
+                masks = list((getattr(media, "search_masks", {}) or {}).get(
+                    "scene", []))
+                references = list(dict.fromkeys(
+                    path for event in media.search_results
+                    for path in (event.query_files or [event.query_file])))
                 payload = {
                     "summary": {
-                        "status": "completed",
+                        "status": ("completed" if not issues else
+                                   "completed_with_errors"),
                         "mode": "search",
                         "action": "find_similar_scenes",
                         "scenes_detected": len(media.search_results),
-                        "scenes_exported": len(records),
+                        "scenes_included": len(records),
+                        "scenes_exported": exported_count,
+                        "scenes_failed": failed_count,
                         "scenes_hidden": sum(
                             not event.enabled for event in media.search_results),
+                        "audit_passed": not issues,
+                        "issues": issues,
                     },
                     "scenes": records,
-                    "references": list(dict.fromkeys(
-                        path for event in media.search_results
-                        for path in (event.query_files or [event.query_file]))),
+                    "results": records,
+                    "reference_files": references,
+                    "references": [{
+                        "file": Path(path).name,
+                        "path": path,
+                        "type": ("image" if Path(path).suffix.lower() in
+                                 IMAGE_EXTENSIONS else "video"),
+                        "exists_at_export": Path(path).is_file(),
+                        "masks": sum(
+                            os.path.normcase(os.path.normpath(str(
+                                mask.get("source") or ""))) ==
+                            os.path.normcase(os.path.normpath(path))
+                            for mask in masks if isinstance(mask, dict)),
+                    } for path in references],
+                    "masks": [{
+                        "mask_id": str(mask.get("mask_id") or ""),
+                        "source": str(mask.get("source") or ""),
+                        "source_file": Path(str(
+                            mask.get("source") or "")).name,
+                        "seconds": float(mask.get("seconds") or 0.0),
+                        "strokes": copy.deepcopy(mask.get("strokes") or []),
+                    } for mask in masks if isinstance(mask, dict)],
+                    "excluded_scenes": [{
+                        "result_id": event.event_id,
+                        "start_frame": event.frame + 1,
+                        "start_frame_zero_based": event.frame,
+                        "end_frame_inclusive": event.end_frame,
+                        "end_frame_exclusive_zero_based": event.end_frame,
+                        "start_seconds": media.seconds_for_frame(event.frame),
+                        "end_seconds": media.seconds_for_frame(event.end_frame),
+                        "confidence": event.confidence,
+                        "reference_files": list(
+                            event.query_files or [event.query_file]),
+                        "reason": "hidden_by_user",
+                    } for event in media.search_results if not event.enabled],
+                    "audit": {
+                        "frame_range_convention": (
+                            "start_frame is one-based; start_frame_zero_based "
+                            "is the decoder index; end_frame_exclusive_zero_based "
+                            "is the half-open decoder boundary; "
+                            "end_frame_inclusive is the final one-based frame"),
+                        "ranges_valid": ranges_valid,
+                        "exported_files_present": files_present,
+                        "exported_durations_valid": durations_valid,
+                        "clips_individually_probed": True,
+                    },
                     "video": {
                         "file": Path(media.path).name,
                         "path": media.path,
@@ -12036,19 +13418,33 @@ class ScenespyApp(QMainWindow):
                         "variable_frame_rate": media.variable_frame_rate,
                     },
                     "parameters": {
-                        "source_index_interval_seconds": 1.0,
+                        "source_index_interval_seconds": (
+                            .25 if float(media.duration) <= 120.0 else
+                            .5 if float(media.duration) <= 600.0 else 1.0),
                         "minimum_confidence": 0.72,
                         "color_invariant_structural_matching": True,
                         "watermark_resistant_views": True,
                         "mirrored_views_considered": True,
                         "multi_reference_consensus": True,
+                        "masked_multiscale_views": bool(masks),
+                        "semantic_context_consolidation": True,
                     },
-                    "output": {"folder": output_dir},
+                    "process": {
+                        "mode": "search",
+                        "action": "find_similar_scenes",
+                        "acceleration_requested": accel,
+                        "generated_at": time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "application_version": __version__,
+                    },
+                    "output": {
+                        "folder": output_dir,
+                        "format": "mp4",
+                        "clips": exported_count,
+                    },
                 }
-                Path(output_dir, "similar_scenes.json").write_text(
-                    json.dumps(payload, indent=2, ensure_ascii=False,
-                               allow_nan=False) + "\n",
-                    encoding="utf-8")
+                engine._write_json_report(
+                    os.path.join(output_dir, "similar_scenes.json"), payload)
                 complete = True
                 return output_dir, exported_path_size(output_dir)
             finally:
@@ -12627,6 +14023,8 @@ class ScenespyApp(QMainWindow):
             text = f"Source index loaded from cache: {current} samples"
         elif stage == "match":
             text = f"Target samples matched: {current} / {total}"
+        elif stage == "restoration_ai":
+            text = f"Difficult matches validated: {current} / {total}"
         elif stage == "image_refine":
             text = f"Search images refined: {current} / {total}"
         elif stage == "image_scan":
@@ -12636,6 +14034,26 @@ class ScenespyApp(QMainWindow):
                 "Frames searched: "
                 f"{self._player_timecode(seconds, duration)} / "
                 f"{self._player_timecode(duration, duration)}")
+        elif stage == "image_ai":
+            text = f"Difficult image searches validated: {current} / {total}"
+        elif stage == "scene_reference":
+            text = f"References analyzed: {current} / {total}"
+        elif stage == "scene_semantic_index":
+            text = f"Semantic samples indexed: {current} / {total}"
+        elif stage == "scene_semantic_cached":
+            text = f"Semantic index loaded: {current} samples"
+        elif stage == "scene_semantic":
+            text = f"Scene candidates validated: {current} / {total}"
+        elif stage == "scene_object":
+            text = f"Object variations compared: {current} / {total}"
+        elif stage == "scene_relation":
+            text = f"Compositions validated: {current} / {total}"
+        elif stage in {
+                "scene_semantic_fallback", "scene_object_fallback",
+                "scene_relation_fallback"}:
+            text = "Optional model unavailable - continuing safely"
+        elif stage == "scene_match":
+            text = f"Similar scenes found: {current}"
         elif stage == "precision_index":
             text = (f"Precision index loaded: {current} samples" if
                     payload.get("cached") else

@@ -96,6 +96,7 @@ class MediaItem:
     reconstruction_action: str = "video"
     search_action: str = "image"
     search_inputs: dict[str, list[str]] = field(default_factory=dict)
+    search_masks: dict[str, list[dict]] = field(default_factory=dict)
     search_results: list[SearchResultEvent] = field(default_factory=list)
     show_enabled_search_results: bool = True
     show_disabled_search_results: bool = True
