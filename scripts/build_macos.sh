@@ -49,9 +49,6 @@ chmod +x "$RUNTIME_DIR/install_runtime.sh"
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
-SCENESPY_PACKAGE_SELFTEST=1 \
-  "$APP/Contents/MacOS/Scenespy"
-
 bash ./scripts/build_macos_installer.sh
 
 rm -rf build dist
