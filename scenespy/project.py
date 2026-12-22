@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path, PurePosixPath
 
 
-PROJECT_VERSION = 2
+PROJECT_VERSION = 3
 
 
 @dataclass
@@ -174,12 +174,32 @@ class ScenespyProject:
         payload = asdict(self)
         payload["project_path"] = target
         project_dir = Path(target).resolve().parent
-        for source, serialized in zip(self.media, payload.get("media", [])):
+
+        def relative_file(value):
+            if not value:
+                return ""
             try:
-                relative = Path(source.path).resolve().relative_to(project_dir)
+                return Path(value).resolve().relative_to(project_dir).as_posix()
             except (OSError, ValueError):
-                continue
-            serialized["project_relative_path"] = relative.as_posix()
+                return ""
+
+        for source, serialized in zip(self.media, payload.get("media", [])):
+            relative = relative_file(source.path)
+            if relative:
+                serialized["project_relative_path"] = relative
+            for name in ("reconstruction_source_path",
+                         "reconstruction_reference_path"):
+                relative = relative_file(getattr(source, name, ""))
+                if relative:
+                    serialized[f"{name}_relative"] = relative
+            serialized["search_input_relative_paths"] = {
+                action: [relative_file(value) for value in values]
+                for action, values in (source.search_inputs or {}).items()
+            }
+            for event, face in zip(source.faces, serialized.get("faces", [])):
+                relative = relative_file(event.crop_file)
+                if relative:
+                    face["crop_file_relative"] = relative
         output = str(self.output_folder or "")
         if output:
             try:
@@ -214,20 +234,63 @@ class ScenespyProject:
         cut_fields = {item.name for item in fields(CutEvent)}
         face_fields = {item.name for item in fields(FaceEvent)}
         search_fields = {item.name for item in fields(SearchResultEvent)}
+
+        def resolve_relative(stored, relative, directory=False):
+            stored = str(stored or "")
+            present = Path(stored).is_dir() if directory else Path(stored).is_file()
+            if present or not relative:
+                return stored
+            candidate = project_dir.joinpath(
+                *PurePosixPath(str(relative)).parts).resolve()
+            try:
+                candidate.relative_to(project_dir)
+            except ValueError:
+                return stored
+            exists = candidate.is_dir() if directory else candidate.is_file()
+            return str(candidate) if exists else stored
+
         media = []
         for item in raw.get("media", []):
             item = dict(item)
             relative = item.pop("project_relative_path", "")
             stored_path = str(item.get("path") or "")
-            if relative and not Path(stored_path).is_file():
-                candidate = project_dir.joinpath(
-                    *PurePosixPath(str(relative)).parts).resolve()
-                try:
-                    candidate.relative_to(project_dir)
-                except ValueError:
-                    candidate = None
-                if candidate is not None and candidate.is_file():
-                    item["path"] = str(candidate)
+            item["path"] = resolve_relative(stored_path, relative)
+            for name in ("reconstruction_source_path",
+                         "reconstruction_reference_path"):
+                relative = item.pop(f"{name}_relative", "")
+                item[name] = resolve_relative(item.get(name), relative)
+            path_map = {}
+            relative_inputs = item.pop("search_input_relative_paths", {})
+            search_inputs = item.get("search_inputs") or {}
+            for action, values in list(search_inputs.items()):
+                relatives = (relative_inputs.get(action, [])
+                             if isinstance(relative_inputs, dict) else [])
+                resolved = []
+                for index, value in enumerate(values):
+                    relative = relatives[index] if index < len(relatives) else ""
+                    next_value = resolve_relative(value, relative)
+                    path_map[os.path.normcase(os.path.normpath(str(value)))] = (
+                        next_value)
+                    resolved.append(next_value)
+                search_inputs[action] = resolved
+            item["search_inputs"] = search_inputs
+            for masks in (item.get("search_masks") or {}).values():
+                for mask in masks or []:
+                    if not isinstance(mask, dict):
+                        continue
+                    key = os.path.normcase(os.path.normpath(str(
+                        mask.get("source") or "")))
+                    if key in path_map:
+                        mask["source"] = path_map[key]
+            for result in item.get("search_results", []):
+                key = os.path.normcase(os.path.normpath(str(
+                    result.get("query_file") or "")))
+                if key in path_map:
+                    result["query_file"] = path_map[key]
+                result["query_files"] = [
+                    path_map.get(
+                        os.path.normcase(os.path.normpath(str(value))), value)
+                    for value in result.get("query_files", [])]
             if "analyzed" not in item:
                 item["analyzed"] = bool(item.get("cuts") or item.get("faces"))
             if "exported" not in item:
@@ -235,9 +298,16 @@ class ScenespyProject:
             item["cuts"] = [CutEvent(**{
                 key: value for key, value in event.items()
                 if key in cut_fields}) for event in item.get("cuts", [])]
-            item["faces"] = [FaceEvent(**{
-                key: value for key, value in event.items()
-                if key in face_fields}) for event in item.get("faces", [])]
+            restored_faces = []
+            for event in item.get("faces", []):
+                event = dict(event)
+                relative = event.pop("crop_file_relative", "")
+                event["crop_file"] = resolve_relative(
+                    event.get("crop_file"), relative)
+                restored_faces.append(FaceEvent(**{
+                    key: value for key, value in event.items()
+                    if key in face_fields}))
+            item["faces"] = restored_faces
             item["search_results"] = [SearchResultEvent(**{
                 key: value for key, value in event.items()
                 if key in search_fields})
@@ -251,15 +321,8 @@ class ScenespyProject:
                 if key in media_fields}))
         output_folder = str(raw.get("output_folder", "") or "")
         relative_output = raw.get("output_folder_relative")
-        if relative_output and not Path(output_folder).is_dir():
-            candidate = project_dir.joinpath(
-                *PurePosixPath(str(relative_output)).parts).resolve()
-            try:
-                candidate.relative_to(project_dir)
-            except ValueError:
-                candidate = None
-            if candidate is not None and candidate.is_dir():
-                output_folder = str(candidate)
+        output_folder = resolve_relative(
+            output_folder, relative_output, directory=True)
         return cls(
             media=media,
             output_folder=output_folder,

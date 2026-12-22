@@ -1,8 +1,8 @@
 # Scenespy
 
-Scenespy is a desktop app designed to detect and review useful moments in video. It can detect visual scene changes, contextual audio activity, cut videos by fixed time intervals, or extract faces. It helps streamline the content creation workflow for people who work with video. Its core editing and cutting modes are lightweight, while optional AI packages are used for face detection.
+Scenespy is a desktop app designed to detect and review useful moments in video. It can detect visual scene changes, contextual audio activity, cut videos by fixed time intervals, extract faces, search a video using visual references, or restore an edited video from a higher-quality source. It helps streamline the content creation workflow for people who work with video. Its core editing and cutting modes are lightweight, while the optional AI Pack enables face search and improves supported analyses.
 
-The goal is simple: choose a video, choose an output folder, select the cutting mode, and let the app process it.
+The goal is simple: choose a video, choose an output folder, select an analysis mode, and let the app process it.
 
 ---
 Face detection and cropping from video:
@@ -24,6 +24,8 @@ Detection and cutting of video scenes:
 - Detects contextual audio activity, preserves the complete source timeline, and selects active regions for export.
 - Splits videos by time interval using markers that can be adjusted before export.
 - Detects faces and places reviewable face events at the moments where they appear.
+- Finds images, similar scenes, or specific faces in a source video using one or more visual references.
+- Restores an edited video with matching frames from a higher-quality source while preserving the reference edit's timing and audio.
 - Plays video and audio inside the editor with play, pause, seek, and skip controls.
 - Saves non-destructive `.scenespy` projects so analysis can be reviewed later.
 - Processes one or multiple videos in queue.
@@ -41,6 +43,8 @@ If you want to use scenespy directly in Google Colab or other cloud services: [S
    - **Audio detection**
    - **Every seconds**
    - **Detect faces**
+   - **Search Engine**
+   - **Restoration Video**
 5. Adjust sensitivity if necessary.
 6. Choose the available hardware acceleration.
 7. Click **Analyze video**.
@@ -70,6 +74,22 @@ Cuts the video into fixed-duration parts. It is the most predictable mode: you c
 
 Searches for faces in the video and saves images of the detected faces. It is a mode that can scan every frame of the video to find faces, even those difficult to visualize.  
 It does not classify by person and saves the same person's face at different moments.
+
+### Search Engine
+
+Searches the video on the timeline using one or more images or video clips as references. Results remain reviewable on the timeline and can be included, hidden, adjusted, or exported.
+
+- **Find Image in Video** finds the source frames most similar to each selected image and exports the enabled matches at the source video's original quality.
+- **Find Similar Scenes** learns the shared visual pattern and context from images, video clips, and optional masks, then returns matching sequences with editable start and end points.
+- **Find Faces in Video** detects the people represented by the selected images and finds matching face events throughout the video. Optional masks can identify which face matters when a reference contains several people.
+
+Find Image works with the standard visual pipeline. Find Similar Scenes can use the AI Pack as an optional precision layer, while Find Faces requires the AI Pack.
+
+### Restoration Video
+
+Reconstructs a lower-quality or unavailable edit from a higher-quality source video. **Source** is the original video that supplies the replacement frames, resolution, frame rate, and visual quality. **Reference Edit** is the video whose cuts, timing, duration, and audio the reconstruction attempts to reproduce.
+
+The mode combines visual matching, temporal alignment, and audio evidence when useful. Confident matches use frames from the source; intervals without a safe match remain black so the output keeps the reference edit's complete duration without inserting unrelated content. The timeline displays every reconstructed or unmatched interval for review before export, and the synchronized target preview allows direct comparison with the source.
 
 ## Sensitivity
 

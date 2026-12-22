@@ -13,6 +13,7 @@ import os
 import base64
 import shutil
 import subprocess
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -35,7 +36,7 @@ from .shared import (CREATE_NO_WINDOW, external_process_env, ffmpeg_path,
                      unregister_child_process)
 
 
-INDEX_VERSION = 10
+INDEX_VERSION = 11
 SAMPLE_WIDTH = 160
 SAMPLE_HEIGHT = 90
 
@@ -331,6 +332,53 @@ def _structural_descriptor(gray):
     return descriptor
 
 
+def _active_picture_gray(gray):
+    """Remove only contiguous, near-black padding around the active picture.
+
+    Exported square/vertical edits are commonly stored inside a wider frame.
+    Keeping those synthetic bars in the descriptor can make logos and other
+    high-contrast frames look more similar than the actual source crop.
+    """
+    height, width = gray.shape[:2]
+    if height < 16 or width < 16:
+        return gray
+    values = gray.astype(np.float32)
+    active_columns = ((values.mean(axis=0) > 6.0) |
+                      (values.std(axis=0) > 5.0))
+    active_rows = ((values.mean(axis=1) > 6.0) |
+                   (values.std(axis=1) > 5.0))
+    columns = np.flatnonzero(active_columns)
+    rows = np.flatnonzero(active_rows)
+    if not len(columns) or not len(rows):
+        return gray
+    detected_left, detected_right = int(columns[0]), int(columns[-1]) + 1
+    detected_top, detected_bottom = int(rows[0]), int(rows[-1]) + 1
+    left_margin, right_margin = detected_left, width - detected_right
+    top_margin, bottom_margin = detected_top, height - detected_bottom
+
+    def padded_pair(first, second, size):
+        minimum = size * .12
+        return (first >= minimum and second >= minimum and
+                max(first, second) <= min(first, second) * 2.5)
+
+    # A dark scene can legitimately have empty space on one edge. Synthetic
+    # aspect-ratio padding instead forms a substantial, roughly balanced pair.
+    if padded_pair(left_margin, right_margin, width):
+        left, right = detected_left, detected_right
+    else:
+        left, right = 0, width
+    if padded_pair(top_margin, bottom_margin, height):
+        top, bottom = detected_top, detected_bottom
+    else:
+        top, bottom = 0, height
+    # Never turn a genuinely dark or sparsely lit frame into a tiny crop.
+    if ((left == 0 and right == width and top == 0 and bottom == height) or
+            (right - left) < width * .35 or
+            (bottom - top) < height * .35):
+        return gray
+    return gray[top:bottom, left:right]
+
+
 def frame_descriptor(frame):
     """Return a compact, overlay-resistant structural descriptor.
 
@@ -341,6 +389,7 @@ def frame_descriptor(frame):
     if frame is None or not getattr(frame, "size", 0):
         raise ValueError("A non-empty image is required")
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    gray = _active_picture_gray(gray)
     height, width = gray.shape[:2]
     borderless = gray[
         int(height * .06):max(int(height * .94), int(height * .06) + 1),
@@ -363,6 +412,27 @@ def frame_descriptor(frame):
             left = round((width - crop_width) * x_ratio)
             views.append(gray[
                 top:top + crop_height, left:left + crop_width])
+    # Aspect-compatible windows are essential when a square or vertical edit
+    # is a tight crop of a wide source. Keep a fixed view count for every
+    # frame so cached indexes and vectorized matching remain homogeneous.
+    square_side = min(height, width)
+    if width >= height:
+        extent = width - square_side
+        for ratio in (0.0, .25, .5, .75, 1.0):
+            left = round(extent * ratio)
+            views.append(gray[:, left:left + square_side])
+    else:
+        extent = height - square_side
+        for ratio in (0.0, .25, .5, .75, 1.0):
+            top = round(extent * ratio)
+            views.append(gray[top:top + square_side, :])
+    tight_side = max(8, round(square_side * .62))
+    for y_ratio in (0.0, .5, 1.0):
+        top = round((height - tight_side) * y_ratio)
+        for x_ratio in (0.0, .5, 1.0):
+            left = round((width - tight_side) * x_ratio)
+            views.append(gray[top:top + tight_side,
+                              left:left + tight_side])
     descriptors = [_structural_descriptor(view) for view in views]
     descriptors.extend(
         _structural_descriptor(cv2.flip(view, 1)) for view in views)
@@ -545,8 +615,9 @@ def _sample_frames(path, interval_seconds, stop_cb=None,
         "-vf", ",".join(filters),
         "-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
     ]
+    error_stream = tempfile.TemporaryFile()
     process = subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        command, stdout=subprocess.PIPE, stderr=error_stream,
         stdin=subprocess.DEVNULL, env=external_process_env(),
         creationflags=CREATE_NO_WINDOW)
     register_child_process(process)
@@ -569,13 +640,19 @@ def _sample_frames(path, interval_seconds, stop_cb=None,
                 0.0, (index + .5) * interval - .5 / timing.fps))
             yield seconds, frame
             index += 1
-        return_code = process.wait()
+        try:
+            return_code = process.wait(timeout=(3 if stop_cb and stop_cb()
+                                                else None))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            return_code = process.wait()
         if return_code and not (stop_cb and stop_cb()):
-            error = process.stderr.read().decode(errors="replace").strip()
+            error_stream.seek(0)
+            error = error_stream.read().decode(errors="replace").strip()
             raise RuntimeError(error or "FFmpeg could not sample the video")
     finally:
         unregister_child_process(process)
-        for stream in (process.stdout, process.stderr):
+        for stream in (process.stdout, error_stream):
             try:
                 stream.close()
             except Exception:
@@ -602,8 +679,9 @@ def _window_descriptors(path, start_seconds, duration_seconds, output_fps,
         ),
         "-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
     ]
+    error_stream = tempfile.TemporaryFile()
     process = subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        command, stdout=subprocess.PIPE, stderr=error_stream,
         stdin=subprocess.DEVNULL, env=external_process_env(),
         creationflags=CREATE_NO_WINDOW)
     register_child_process(process)
@@ -619,13 +697,19 @@ def _window_descriptors(path, start_seconds, duration_seconds, output_fps,
             frame = np.frombuffer(raw, dtype=np.uint8).reshape(
                 SAMPLE_HEIGHT, SAMPLE_WIDTH, 3)
             descriptors.append(frame_descriptor(frame))
-        return_code = process.wait()
+        try:
+            return_code = process.wait(timeout=(3 if stop_cb and stop_cb()
+                                                else None))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            return_code = process.wait()
         if return_code and not (stop_cb and stop_cb()):
-            error = process.stderr.read().decode(errors="replace").strip()
+            error_stream.seek(0)
+            error = error_stream.read().decode(errors="replace").strip()
             raise RuntimeError(error or "FFmpeg could not decode a refinement window")
     finally:
         unregister_child_process(process)
-        for stream in (process.stdout, process.stderr):
+        for stream in (process.stdout, error_stream):
             try:
                 stream.close()
             except Exception:
@@ -3177,14 +3261,48 @@ class ReconstructionEngine:
         if not matches:
             return []
         interval = max(0.05, float(interval_seconds))
+        supported = [
+            item.similarity >= minimum_similarity for item in matches]
+        # A crop, flash or edit transition can briefly weaken appearance even
+        # while strong frames on both sides prove one continuous source path.
+        # Bridge only short, temporally coherent valleys; unrelated candidates
+        # and unbounded weak tails remain black-fill segments.
+        strong_indexes = [
+            index for index, value in enumerate(supported) if value]
+        for left_index, right_index in zip(
+                strong_indexes, strong_indexes[1:]):
+            if right_index - left_index <= 1:
+                continue
+            left, right = matches[left_index], matches[right_index]
+            reference_span = right.reference_seconds - left.reference_seconds
+            source_span = right.source_seconds - left.source_seconds
+            if (right_index - left_index > 4 or reference_span <= 0 or
+                    left.mirrored != right.mirrored or
+                    not (-.15 <= source_span / reference_span <= 12.0)):
+                continue
+            tolerance = max(.50, interval * 3.0)
+            coherent = True
+            for index in range(left_index + 1, right_index):
+                item = matches[index]
+                ratio = ((item.reference_seconds - left.reference_seconds) /
+                         reference_span)
+                expected = left.source_seconds + source_span * ratio
+                if (item.mirrored != left.mirrored or
+                        abs(item.source_seconds - expected) > tolerance):
+                    coherent = False
+                    break
+            if coherent:
+                for index in range(left_index + 1, right_index):
+                    supported[index] = True
         segments = []
-        current = [matches[0]]
+        current = [(0, matches[0])]
 
-        def compatible(group, match):
-            previous = group[-1]
-            if previous.similarity < minimum_similarity or match.similarity < minimum_similarity:
-                return (previous.similarity < minimum_similarity and
-                        match.similarity < minimum_similarity)
+        def compatible(group, indexed_match):
+            index, match = indexed_match
+            previous_index, previous = group[-1]
+            if not supported[previous_index] or not supported[index]:
+                return (not supported[previous_index] and
+                        not supported[index])
             reference_delta = match.reference_seconds - previous.reference_seconds
             source_delta = match.source_seconds - previous.source_seconds
             if previous.mirrored != match.mirrored or reference_delta <= 0:
@@ -3193,7 +3311,8 @@ class ReconstructionEngine:
             if not (-.15 <= speed <= 12.0):
                 return False
             previous_speeds = []
-            for left, right in zip(group, group[1:]):
+            for (_left_index, left), (_right_index, right) in zip(
+                    group, group[1:]):
                 delta_reference = right.reference_seconds - left.reference_seconds
                 if delta_reference > 0:
                     previous_speeds.append(
@@ -3202,39 +3321,46 @@ class ReconstructionEngine:
             if not previous_speeds:
                 return True
             typical = float(np.median(previous_speeds[-4:]))
-            tolerance = max(.65, abs(typical) * .55)
+            # At dense cadence a source index quantized to the same interval
+            # naturally alternates between a repeated sample (0x) and the
+            # next sample (1x). Do not mistake that quantization for a cut.
+            tolerance = max(1.05 if interval <= .25 else .65,
+                            abs(typical) * .55)
             return abs(speed - typical) <= tolerance
 
         def finish(group):
+            indexes = [index for index, _item in group]
+            items = [item for _index, item in group]
             found = (
-                all(item.similarity >= minimum_similarity for item in group) and
-                (len(group) > 1 or
-                 group[0].similarity >= isolated_similarity))
-            confidence = float(np.median([item.similarity for item in group]))
+                all(supported[index] for index in indexes) and
+                (len(items) > 1 or
+                 items[0].similarity >= isolated_similarity))
+            confidence = float(np.median(
+                [item.similarity for item in items]))
             source_end = None
             if found:
                 source_steps = [
                     right.source_seconds - left.source_seconds
-                    for left, right in zip(group, group[1:])
+                    for left, right in zip(items, items[1:])
                     if right.source_seconds >= left.source_seconds]
                 tail_step = (float(np.median(source_steps[-4:]))
                              if source_steps else interval)
-                source_end = group[-1].source_seconds + max(.001, tail_step)
+                source_end = items[-1].source_seconds + max(.001, tail_step)
             return ReconstructionSegment(
-                reference_start=group[0].reference_seconds,
-                reference_end=group[-1].reference_seconds + interval,
-                source_start=group[0].source_seconds if found else None,
+                reference_start=items[0].reference_seconds,
+                reference_end=items[-1].reference_seconds + interval,
+                source_start=items[0].source_seconds if found else None,
                 source_end=source_end,
                 confidence=confidence,
                 matched=found,
-                mirrored=bool(group[0].mirrored) if found else False)
+                mirrored=bool(items[0].mirrored) if found else False)
 
-        for match in matches[1:]:
-            if compatible(current, match):
-                current.append(match)
+        for indexed_match in enumerate(matches[1:], 1):
+            if compatible(current, indexed_match):
+                current.append(indexed_match)
             else:
                 segments.append(finish(current))
-                current = [match]
+                current = [indexed_match]
         segments.append(finish(current))
         return segments
 
@@ -3327,8 +3453,8 @@ class ReconstructionEngine:
             raise ValueError("At least one reconstruction segment is required")
         reference_timing = probe_video_timing(reference)
         source_timing = probe_video_timing(self.source)
-        if reference_timing.width <= 0 or reference_timing.height <= 0:
-            raise RuntimeError("The reference video resolution is unavailable")
+        if source_timing.width <= 0 or source_timing.height <= 0:
+            raise RuntimeError("The source video resolution is unavailable")
         destination = Path(output).resolve()
         destination.parent.mkdir(parents=True, exist_ok=True)
         self.ensure_render_space(reference, destination)
@@ -3336,12 +3462,20 @@ class ReconstructionEngine:
             f".{destination.stem}.{hashlib.sha256(os.urandom(16)).hexdigest()[:12]}.part"
             f"{destination.suffix or '.mp4'}")
         filter_script = temporary.with_suffix(temporary.suffix + ".filters.txt")
-        width, height = reference_timing.width, reference_timing.height
-        fps = reference_timing.fps
+        # Restoration rebuilds the target edit from original source frames.
+        # The target owns its cuts, duration, timing and audio, while spatial
+        # quality belongs to the source. Using the target canvas here would
+        # throw away precisely the resolution this mode exists to recover.
+        width, height = source_timing.width, source_timing.height
+        # Keep the source cadence as well as its spatial resolution. Target
+        # timestamps remain authoritative, so its edit duration is reproduced
+        # on a higher-quality source frame grid without interpolation.
+        fps = source_timing.fps
         filters, labels = [], []
+        # The target supplies the authoritative duration, but its frame count
+        # belongs to its own cadence. Recalculate on the source FPS grid.
         total_output_frames = max(
-            1, int(reference_timing.total_frames or
-                   round(reference_timing.duration * fps)))
+            1, int(round(reference_timing.duration * fps)))
         video_delay = max(
             0.0, float(reference_timing.video_start) -
             float(reference_timing.audio_start))
@@ -3382,8 +3516,8 @@ class ReconstructionEngine:
                         f"[0:v]trim=start={source_start:.9f}:end={frozen_end:.9f},"
                         "setpts=PTS-STARTPTS,"
                         f"{orientation_filter}"
-                        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+                        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                        f"crop={width}:{height}:(iw-ow)/2:(ih-oh)/2,"
                         f"fps={fps:.12f},"
                         f"tpad=stop_mode=clone:stop_duration="
                         f"{duration + 1 / fps:.9f},"
@@ -3396,8 +3530,8 @@ class ReconstructionEngine:
                         f"[0:v]trim=start={source_start:.9f}:end={source_end:.9f},"
                         f"setpts={time_scale:.12f}*(PTS-STARTPTS),"
                         f"{orientation_filter}"
-                        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+                        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                        f"crop={width}:{height}:(iw-ow)/2:(ih-oh)/2,"
                         f"fps={fps:.12f},"
                         f"tpad=stop_mode=clone:stop_duration="
                         f"{duration + 1 / fps:.9f},"

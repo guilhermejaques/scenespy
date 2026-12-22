@@ -24,7 +24,7 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir={#OutputDir}
 OutputBaseFilename=Scenespy-{#AppVersion}-windows-x64-setup
-SetupIconFile=..\..\scenespy\assets\images\exe-icon.ico
+SetupIconFile=..\..\scenespy\assets\images\app-icon.ico
 LicenseFile=..\..\LICENSE
 UninstallDisplayIcon={app}\{#AppExeName}
 Compression=lzma2/ultra64
@@ -35,6 +35,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 CloseApplications=yes
+UsePreviousTasks=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -48,7 +49,7 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "aifeatures"; Description: "Install the AI Pack (recommended; required for Detect Faces and Find Faces, and improves other analyses; up to 6 GB)"; GroupDescription: "Optional features:"; Flags: checkedonce
+Name: "aifeatures"; Description: "Install the AI Pack (recommended; required for Detect Faces and Find Faces, and improves other analyses; up to 6 GB)"; GroupDescription: "Optional features:"
 
 [Run]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install_runtime_windows.ps1"" -TorchMode cpu -SkipAI"; StatusMsg: "Downloading and installing required Scenespy components..."; Flags: runhidden waituntilterminated

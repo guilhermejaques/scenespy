@@ -40,7 +40,7 @@ Type=Application
 Name=Scenespy
 Comment=Video scene detection and editing
 Exec=$TARGET/Scenespy
-Icon=$TARGET/_internal/scenespy/assets/images/x-256.png
+Icon=$TARGET/_internal/scenespy/assets/images/app-icon-256.png
 Terminal=false
 Categories=AudioVideo;Video;
 DESKTOP

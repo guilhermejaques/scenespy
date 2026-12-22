@@ -264,6 +264,8 @@ class FaceDetectionEngine:
                     self.appearance_tracking = False
                     self.face_recognizer = None
         if self.identity_mode:
+            # Evita trocar rostos durante o rastreamento.
+            self.appearance_tracking = True
             self.identity_references = self._load_identity_references()
             if not self.identity_references:
                 raise RuntimeError(
@@ -301,10 +303,8 @@ class FaceDetectionEngine:
         x1, y1, x2, y2 = [float(value) for value in box]
         points = np.asarray(keypoints, dtype=np.float32).reshape(-1, 2)
         if len(points) >= 5 and self.face_recognizer is not None:
-            # YOLO: left eye, right eye, nose, left mouth, right mouth.
-            # FaceRecognizerSF/YuNet: right eye, left eye, nose, right mouth,
-            # left mouth.
-            ordered = points[[1, 0, 2, 4, 3]].reshape(-1)
+            # Mantem a ordem esperada pelo SFace.
+            ordered = points[:5].reshape(-1)
             face_row = np.array([[
                 x1, y1, max(1.0, x2 - x1), max(1.0, y2 - y1),
                 *ordered.tolist(), float(confidence)]], dtype=np.float32)
@@ -426,28 +426,42 @@ class FaceDetectionEngine:
             .55 * face_coverage + .35 * mask_precision + .10 * center_selected)
 
     def _identity_match(self, track):
-        scored = []
-        for sample in track.get("identity_samples", []):
+        scored_by_sample = []
+        for sample_index, sample in enumerate(
+                track.get("identity_samples", [])):
             feature = self._identity_feature(sample[1])
             if feature is None:
                 continue
+            sample_scores = []
             for reference in self.identity_references:
                 similarity = float(np.dot(feature.reshape(-1),
                                           reference["feature"].reshape(-1)))
-                scored.append((similarity, reference["file"]))
-        if not scored:
+                sample_scores.append((similarity, reference))
+            if sample_scores:
+                scored_by_sample.append((sample_index, sample_scores))
+        if not scored_by_sample:
             return None
-        scored.sort(reverse=True)
-        best_score, best_file = scored[0]
-        # One exceptionally strong observation is sufficient. Near the normal
-        # threshold, require corroboration from another video observation.
-        corroborated = any(
-            score >= self.identity_threshold - 0.03
-            for score, _path in scored[1:])
-        if not (best_score >= self.identity_threshold + 0.05 or
-                (best_score >= self.identity_threshold and corroborated)):
+        # Confirma a identidade em mais de um frame.
+        candidates = []
+        for reference_index, reference in enumerate(self.identity_references):
+            observations = sorted(
+                ((sample_scores[reference_index][0], sample_index)
+                 for sample_index, sample_scores in scored_by_sample),
+                reverse=True)
+            if len(observations) < 2:
+                continue
+            strongest, strongest_sample = observations[0]
+            corroboration = observations[1][0]
+            candidates.append((corroboration, strongest,
+                               strongest_sample, reference))
+        if not candidates:
             return None
-        return best_score, best_file
+        corroboration, best_score, best_sample, best_reference = max(
+            candidates, key=lambda item: (item[0], item[1]))
+        if (best_score < self.identity_threshold or
+                corroboration < self.identity_threshold - .03):
+            return None
+        return best_score, best_reference["file"], best_sample
 
     def stop(self):
         self._stop = True
@@ -602,16 +616,19 @@ class FaceDetectionEngine:
                                    np.asarray(right).reshape(-1)), -1.0, 1.0))
                     except Exception:
                         appearance = None
-                # IoU remains authoritative. Appearance can break ambiguous
-                # ties or recover the same face after quick motion, but never
-                # invalidates a match the proven tracker would have accepted.
+                # A aparencia ajuda quando os rostos se cruzam.
                 eligible = overlap >= threshold
+                if (eligible and self.identity_mode and appearance is not None
+                        and appearance < .05):
+                    eligible = False
                 if not eligible and appearance is not None:
                     eligible = overlap >= 0.08 and appearance >= 0.58
                 if eligible:
                     score = overlap
                     if appearance is not None:
-                        score = overlap * 0.82 + max(0.0, appearance) * 0.18
+                        appearance_weight = .38 if self.identity_mode else .18
+                        score = (overlap * (1.0 - appearance_weight) +
+                                 max(0.0, appearance) * appearance_weight)
                         if overlap < threshold:
                             score -= 0.08
                     pairs.append((score, track_idx, det_idx))
@@ -751,8 +768,13 @@ class FaceDetectionEngine:
             "best_frame": int(frame_idx),
             "recent_candidates": [candidate],
             "review_candidates": [candidate],
-            "identity_samples": [(float(detection["quality"]),
-                                  detection["identity_face"].copy())],
+            "identity_samples": ([
+                (float(detection["quality"]),
+                 detection["identity_face"].copy(),
+                 detection["face_crop"].copy(),
+                 tuple(detection["box"]), tuple(detection["crop_box"]),
+                 timestamp, int(frame_idx))
+            ] if self.identity_mode else []),
             "appearance_feature": detection.get("appearance_feature"),
         }
 
@@ -790,11 +812,16 @@ class FaceDetectionEngine:
         if detection.get("landmarks_valid") or (
                 track["frames"] >= min_lm_frames and self._valid_landmarks(detection["face_raw"])):
             track["valid"] = min(track["valid"] + 1, track["frames"])
-        samples = track.setdefault("identity_samples", [])
-        samples.append((float(detection["quality"]),
-                        detection["identity_face"].copy()))
-        samples.sort(key=lambda item: item[0], reverse=True)
-        del samples[5:]
+        if self.identity_mode:
+            samples = track.setdefault("identity_samples", [])
+            samples.append((float(detection["quality"]),
+                            detection["identity_face"].copy(),
+                            detection["face_crop"].copy(),
+                            tuple(detection["box"]),
+                            tuple(detection["crop_box"]),
+                            timestamp, int(frame_idx)))
+            samples.sort(key=lambda item: item[0], reverse=True)
+            del samples[5:]
 
     def _save_face_track_if_valid(self, track, outdir, min_required, cfg):
         has_enough_frames = track["frames"] >= min_required
@@ -804,6 +831,19 @@ class FaceDetectionEngine:
         if self.identity_mode:
             accepted = bool(accepted and identity_match is not None)
         if accepted:
+            if identity_match is not None and len(identity_match) >= 3:
+                sample_index = int(identity_match[2])
+                samples = track.get("identity_samples", [])
+                if 0 <= sample_index < len(samples) and len(samples[sample_index]) >= 3:
+                    matched_sample = samples[sample_index]
+                    matched_face = matched_sample[2]
+                    if matched_face is not None and matched_face.size:
+                        track["face"] = matched_face.copy()
+                        if len(matched_sample) >= 7:
+                            track["best_box"] = tuple(matched_sample[3])
+                            track["best_crop_box"] = tuple(matched_sample[4])
+                            track["best_time"] = float(matched_sample[5])
+                            track["best_frame"] = int(matched_sample[6])
             fname = f"face_{self.done + 1}.png"
             path = os.path.join(outdir, fname)
             if cv2.imwrite(path, track["face"]):

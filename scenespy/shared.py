@@ -381,8 +381,8 @@ MODE_ACCEL_COMPAT = {
     "audio": {"encoder": {"cpu", "nvidia", "amd", "intel", "apple"}, "inference": {"cpu"}},
     "interval": {"encoder": {"cpu", "nvidia", "amd", "intel", "apple"}, "inference": {"cpu"}},
     "faces": {"encoder": {"cpu"}, "inference": {"cpu", "nvidia", "apple"}},
-    "reconstruction": {"encoder": {"cpu", "nvidia", "amd", "intel", "apple"}, "inference": {"cpu"}},
-    "search": {"encoder": {"cpu", "nvidia", "amd", "intel", "apple"}, "inference": {"cpu"}},
+    "reconstruction": {"encoder": {"cpu", "nvidia", "amd", "intel", "apple"}, "inference": {"cpu", "nvidia", "apple"}},
+    "search": {"encoder": {"cpu", "nvidia", "amd", "intel", "apple"}, "inference": {"cpu", "nvidia", "apple"}},
 }
 
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
@@ -571,7 +571,10 @@ def resolve_executable(name):
     """Return bundled executable path first, then system PATH."""
     key = name.lower()
     if key in EXECUTABLE_PATHS:
-        return EXECUTABLE_PATHS[key]
+        cached = EXECUTABLE_PATHS[key]
+        if os.path.isfile(cached):
+            return cached
+        EXECUTABLE_PATHS.pop(key, None)
 
     for candidate in _bundled_executable_candidates(name):
         if os.path.isfile(candidate):

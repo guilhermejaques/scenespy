@@ -99,7 +99,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=str(root / "scenespy" / "assets" / "images" / ("exe-icon.ico" if sys.platform == "win32" else "x.icns")),
+    icon=str(root / "scenespy" / "assets" / "images" / ("app-icon.ico" if sys.platform == "win32" else "app-icon.icns")),
 )
 
 coll = COLLECT(
@@ -116,7 +116,7 @@ if sys.platform == "darwin":
     app = BUNDLE(
         coll,
         name="Scenespy.app",
-        icon=str(root / "scenespy" / "assets" / "images" / "x.icns"),
+        icon=str(root / "scenespy" / "assets" / "images" / "app-icon.icns"),
         bundle_identifier="com.scenespy.app",
         info_plist={
             "LSMinimumSystemVersion": "12.0",

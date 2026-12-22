@@ -26,7 +26,7 @@ mkdir -p \
   "$PACKAGE/usr/share/icons/hicolor/256x256/apps"
 cp -a "$SOURCE"/. "$PACKAGE/opt/scenespy/"
 ln -s /opt/scenespy/Scenespy "$PACKAGE/usr/bin/scenespy"
-cp "$SOURCE/_internal/scenespy/assets/images/x-256.png" \
+cp "$SOURCE/_internal/scenespy/assets/images/app-icon-256.png" \
   "$PACKAGE/usr/share/icons/hicolor/256x256/apps/scenespy.png"
 
 cat > "$PACKAGE/DEBIAN/control" <<CONTROL
