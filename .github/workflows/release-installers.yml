@@ -50,7 +50,13 @@ jobs:
       - name: Install application build dependencies
         run: python scripts/install_build_dependencies.py
       - name: Run test suite
-        run: python -m unittest discover -s tests
+        shell: bash
+        run: |
+          if [[ -d tests ]]; then
+            python -m unittest discover -s tests
+          else
+            echo "Private test suite is not included in this checkout."
+          fi
       - name: Install Inno Setup
         if: runner.os == 'Windows'
         run: choco install innosetup --yes --no-progress
