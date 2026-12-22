@@ -30,6 +30,15 @@ if [[ -z "$PAYLOAD_LINE" ]]; then
   exit 1
 fi
 
+if [[ -t 0 ]]; then
+  read -r -p "Installation folder [$TARGET]: " SELECTED_TARGET
+  TARGET="${SELECTED_TARGET:-$TARGET}"
+fi
+case "$TARGET" in
+  /*) ;;
+  *) echo "The installation folder must be an absolute path." >&2; exit 1 ;;
+esac
+
 mkdir -p "$TARGET" "$BIN_DIR" "$APPLICATIONS_DIR"
 tail -n "+$PAYLOAD_LINE" "$SELF" | tar -xz -C "$TARGET" --strip-components=1
 ln -sfn "$TARGET/Scenespy" "$BIN_DIR/scenespy"

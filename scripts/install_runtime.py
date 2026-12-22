@@ -477,7 +477,7 @@ def ensure_ai_pack(torch_mode):
         venv.EnvBuilder(
             with_pip=True,
             clear=True,
-            symlinks=sys.platform != "win32",
+            symlinks=False,
         ).create(pack_dir)
 
     print("Installing AI packages for face analysis and semantic scene search.")
