@@ -21,8 +21,8 @@ Detection and cutting of video scenes:
 ## What the app does
 
 - Detects video scenes and places editable cut markers on a timeline.
-- Detects contextual audio activity, preserves the complete source timeline, and selects active regions for export.
-- Splits videos by time interval using markers that can be adjusted before export.
+- Detects audio activity in the video and creates cuts on the timeline based on the presence or absence of audio.
+- Split videos into fixed time intervals using markers that can be adjusted before export.
 - Detects faces and places reviewable face events at the moments where they appear.
 - Finds images, similar scenes, or specific faces in a source video using one or more visual references.
 - Restores an edited video with matching frames from a higher-quality source while preserving the reference edit's timing and audio.
@@ -30,7 +30,7 @@ Detection and cutting of video scenes:
 - Saves non-destructive `.scenespy` projects so analysis can be reviewed later.
 - Processes one or multiple videos in queue.
 - Creates an organized output folder for each process.
-- Generates auditable metadata such as `scenes.json`, `audio.json`, and, when necessary, `cut_errors.json`.
+- Generates auditable metadata `scenes.json`, `audio.json`, `cut_errors.json`.
 
 ## How to use
 If you want to use scenespy directly in Google Colab or other cloud services: [Scenespy ipynb](https://github.com/guilhermejaques/scenespy/blob/main/Scenespy_Colab.ipynb)
