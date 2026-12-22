@@ -474,7 +474,11 @@ def ensure_ai_pack(torch_mode):
     if not python_executable_works(py):
         print(f"Creating Scenespy AI environment: {pack_dir}")
         pack_dir.parent.mkdir(parents=True, exist_ok=True)
-        venv.EnvBuilder(with_pip=True, clear=True, symlinks=True).create(pack_dir)
+        venv.EnvBuilder(
+            with_pip=True,
+            clear=True,
+            symlinks=sys.platform != "win32",
+        ).create(pack_dir)
 
     print("Installing AI packages for face analysis and semantic scene search.")
     run([py, "-m", "pip", "install", "--upgrade", "pip"])
