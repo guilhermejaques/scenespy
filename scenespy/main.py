@@ -46,11 +46,34 @@ def _restoration_selftest():
         raise RuntimeError("Restoration audio fingerprint self-test failed")
 
 
+def _packaged_app_selftest():
+    """Validate bundled modules and resources without opening the interface."""
+    from pathlib import Path
+
+    import PySide6
+
+    from . import qt_app
+
+    assets = Path(qt_app.__file__).parent / "assets"
+    required = (
+        assets / "fonts" / "JetBrainsMono-Regular.ttf",
+        assets / "images" / "app-icon.png",
+    )
+    missing = [str(path) for path in required if not path.is_file()]
+    if missing:
+        raise RuntimeError("Missing packaged resources: " + ", ".join(missing))
+    _restoration_selftest()
+    print(f"Scenespy packaged application self-test passed with Qt {PySide6.__version__}.")
+
+
 def main():
     install_crash_logging()
     configure_linux_virtual_machine_graphics()
     if os.environ.get("SCENESPY_RUNTIME_SELFTEST") == "1":
         _runtime_selftest()
+    if os.environ.get("SCENESPY_PACKAGE_SELFTEST") == "1":
+        _packaged_app_selftest()
+        raise SystemExit(0)
     from PySide6.QtWidgets import QMessageBox
     from .qt_app import ScenespyApp, create_application
     application = create_application(sys.argv)

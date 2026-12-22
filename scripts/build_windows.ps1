@@ -53,18 +53,15 @@ if (-not (Test-Path (Join-Path $ReleaseApp "_internal\models\face_recognition_sf
     throw "Build finished, but SFace model was not found in $ReleaseApp\_internal\models"
 }
 
-$PreviousQpaPlatform = $env:QT_QPA_PLATFORM
-$PreviousAppSelfTest = $env:SCENESPY_APP_SELFTEST
+$PreviousPackageSelfTest = $env:SCENESPY_PACKAGE_SELFTEST
 try {
-    $env:QT_QPA_PLATFORM = "offscreen"
-    $env:SCENESPY_APP_SELFTEST = "1"
+    $env:SCENESPY_PACKAGE_SELFTEST = "1"
     & (Join-Path $ReleaseApp "Scenespy.exe")
     if ($LASTEXITCODE -ne 0) {
         throw "Packaged Windows application self-test failed with exit code $LASTEXITCODE"
     }
 } finally {
-    $env:QT_QPA_PLATFORM = $PreviousQpaPlatform
-    $env:SCENESPY_APP_SELFTEST = $PreviousAppSelfTest
+    $env:SCENESPY_PACKAGE_SELFTEST = $PreviousPackageSelfTest
 }
 
 New-Item -ItemType Directory -Force -Path $DependenciesDir | Out-Null
