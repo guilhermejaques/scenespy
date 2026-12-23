@@ -37,7 +37,7 @@ from PySide6.QtCore import (QEasingCurve, QEvent, QLocale, QPoint, QPointF, QPro
 from PySide6.QtGui import (QAction, QBrush, QColor, QCursor, QDesktopServices, QFont, QFontDatabase,
                            QFontMetrics,
                            QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath,
-                           QPen, QPixmap, QPolygonF)
+                            QPen, QPixmap, QPolygonF)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -977,7 +977,14 @@ class TargetComparisonRestoreButton(QToolButton):
         self._drag_offset = None
         self._press_position = None
         self._dragged = False
-        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        self._parent_position = QPoint(8, 8)
+        self.setWindowFlags(
+            Qt.WindowType.Tool |
+            Qt.WindowType.FramelessWindowHint |
+            Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setAutoFillBackground(False)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
 
     def _bounded_position(self, point):
         parent = self.parentWidget()
@@ -989,8 +996,20 @@ class TargetComparisonRestoreButton(QToolButton):
             max(margin, min(point.y(), parent.height() - self.height() - margin)))
 
     def clamp_to_parent(self):
-        self.move(self._bounded_position(self.pos()))
+        self.move_in_parent(self._parent_position)
         self.raise_()
+
+    def move_in_parent(self, point):
+        parent = self.parentWidget()
+        self._parent_position = self._bounded_position(point)
+        if parent:
+            self.move(parent.mapToGlobal(self._parent_position))
+
+    def position_in_parent(self):
+        return QPoint(self._parent_position)
+
+    def sync_to_parent(self):
+        self.move_in_parent(self._parent_position)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1008,8 +1027,10 @@ class TargetComparisonRestoreButton(QToolButton):
                     self._press_position).manhattanLength() >=
                     QApplication.startDragDistance()):
                 self._dragged = True
-            target = self.mapToParent(event.position().toPoint()) - self._drag_offset
-            self.move(self._bounded_position(target))
+            target_global = (
+                event.globalPosition().toPoint() - self._drag_offset)
+            target = self.parentWidget().mapFromGlobal(target_global)
+            self.move_in_parent(target)
             self.raise_()
             event.accept()
             return
@@ -4400,8 +4421,11 @@ class TimelineView(QGraphicsView):
         self._thumbnail_rebuild_pending = False
         self._large_timeline = False
         self._dense_timeline = False
+        self._thumbnail_windowed = False
+        self._handle_windowed = False
         self._max_rendered_segments = 400
-        self._max_thumbnail_segments = 80
+        self._max_thumbnail_segments = min(
+            self._max_rendered_segments, self._clip_thumbnail_limit)
         self._viewport_rebuild_timer = QTimer(self)
         self._viewport_rebuild_timer.setSingleShot(True)
         self._viewport_rebuild_timer.setInterval(40)
@@ -4462,7 +4486,9 @@ class TimelineView(QGraphicsView):
 
     def _schedule_viewport_rebuild(self, _value=None):
         if (not self._suppress_viewport_rebuild and
-                self._large_timeline and self.media):
+                (self._large_timeline or self._thumbnail_windowed or
+                 self._handle_windowed) and
+                self.media):
             self._viewport_rebuild_timer.start()
 
     def _rebuild_visible_timeline(self):
@@ -4485,6 +4511,28 @@ class TimelineView(QGraphicsView):
             float(self.horizontalScrollBar().value()), 0.0,
             float(self.viewport().width()),
             max(1.0, float(self.scene().sceneRect().height())))
+
+    def _visible_thumbnail_items(self, items, frame_getter, limit):
+        items = list(items)
+        if len(items) <= limit:
+            return items
+        self._thumbnail_windowed = True
+        visible_rect = (self._zoom_target_visible_rect
+                        if self._zoom_target_visible_rect is not None else
+                        self._viewport_scene_rect())
+        overscan = max(100.0, visible_rect.width() * 0.5)
+        left = visible_rect.left() - overscan
+        right = visible_rect.right() + overscan
+        visible = [
+            item for item in items
+            if left <= self.x_for_frame(frame_getter(item)) <= right]
+        if len(visible) <= limit:
+            return visible
+        center = visible_rect.center().x()
+        return sorted(
+            visible,
+            key=lambda item: abs(
+                self.x_for_frame(frame_getter(item)) - center))[:limit]
 
     def set_media(self, media):
         changed = media is not self.media
@@ -4921,6 +4969,8 @@ class TimelineView(QGraphicsView):
         if not self.media:
             self._large_timeline = False
             self._dense_timeline = False
+            self._thumbnail_windowed = False
+            self._handle_windowed = False
             text = self.scene().addSimpleText("Import a video to begin")
             text.setBrush(QColor(TEXT_MUTED))
             return
@@ -4994,15 +5044,26 @@ class TimelineView(QGraphicsView):
             density_label.setBrush(QColor(TEXT_MUTED))
             density_label.setPos(12, 48)
             density_label.setZValue(3)
+        self._thumbnail_windowed = False
+        thumbnail_layout = rendered_layout
+        if self.media.mode == "reconstruction":
+            thumbnail_layout = [
+                item for item in rendered_layout
+                if (item[2] <= len(self.media.reconstruction_segments) and
+                    self.media.reconstruction_segments[item[2] - 1].get(
+                        "matched", False))]
+        if self.media.mode not in ("faces", "audio"):
+            thumbnail_layout = self._visible_thumbnail_items(
+                thumbnail_layout, lambda item: item[0],
+                self._max_thumbnail_segments)
         clip_frames = [clip_preview_frame(start, end)
-                       for start, end, _index, _display in rendered_layout]
+                       for start, end, _index, _display in thumbnail_layout]
         clip_ends = {clip_preview_frame(start, end): end
-                     for start, end, _index, _display in rendered_layout}
+                     for start, end, _index, _display in thumbnail_layout}
         has_sequences = self.media.analyzed or bool(self.media.cuts)
         clip_thumbnails = (self._clip_thumbnails(clip_frames, clip_ends)
                            if self.media.analyzed and
-                           self.media.mode not in ("faces", "audio") and
-                           len(rendered_layout) <= self._max_thumbnail_segments
+                           self.media.mode not in ("faces", "audio")
                            else {})
         segment_colors = (self._segment_colors(len(boundaries) - 1)
                           if has_sequences else
@@ -5092,13 +5153,15 @@ class TimelineView(QGraphicsView):
         name.setBrush(QBrush(name_fade))
         name.setPos(12, 68)
         name.setZValue(2)
-        drawn_handle_positions = set()
         ordered_cuts = sorted(self.media.cuts, key=lambda cut: cut.frame)
         visible_scene_rect = (
             self._zoom_target_visible_rect
             if self._zoom_target_visible_rect is not None else
             self._viewport_scene_rect())
         handle_overscan = max(100.0, visible_scene_rect.width() * 0.5)
+        self._handle_windowed = (
+            self.content_width > max(1, self.viewport().width()) * 2)
+        handle_candidates = []
         for boundary_index, event in enumerate(ordered_cuts, 1):
             # A removed interval is already a ripple join.  Its source-side
             # boundaries collapse onto the same display point and must not be
@@ -5108,19 +5171,29 @@ class TimelineView(QGraphicsView):
                 continue
             handle_x = self.x_for_frame(event.frame)
             if (self._dense_timeline or
-                    (self._large_timeline and not (
+                    (self._handle_windowed and not (
                         visible_scene_rect.left() - handle_overscan <= handle_x <=
                         visible_scene_rect.right() + handle_overscan))):
                 continue
-            position_key = round(handle_x, 3)
-            if position_key in drawn_handle_positions:
-                continue
-            drawn_handle_positions.add(position_key)
+            handle_candidates.append((handle_x, event))
+        candidate_index = 0
+        while candidate_index < len(handle_candidates):
+            handle_x, event = handle_candidates[candidate_index]
+            next_index = candidate_index + 1
+            while (next_index < len(handle_candidates) and
+                   handle_candidates[next_index][0] - handle_x < 14.0):
+                next_index += 1
             handle = CutHandle(event, self)
             handle.setPos(handle_x, 28)
             handle.setToolTip(
                 f"Cut · {self.display_timecode(self.media.seconds_for_frame(event.frame), self.media.duration)}")
+            grouped = next_index - candidate_index
+            if grouped > 1:
+                handle.setToolTip(
+                    handle.toolTip() +
+                    f" · {grouped - 1} nearby cut(s) · zoom in")
             self.scene().addItem(handle)
+            candidate_index = next_index
         if self.media.faces:
             face_y = (100 if (
                 self.media.mode == "faces" or
@@ -5134,7 +5207,11 @@ class TimelineView(QGraphicsView):
                       (not face.enabled and self.show_detected_faces)))),
                 key=lambda face: face.best_frame)
             face_colors = self._face_colors(face_events)
-            face_thumbnails = self._face_thumbnails(face_events)
+            face_thumbnails = self._face_thumbnails(
+                self._visible_thumbnail_items(
+                    face_events, face_event_source_frame,
+                    min(self._max_rendered_segments,
+                        self._face_thumbnail_limit)))
             for event, face_color in zip(face_events, face_colors):
                 start_x = self.x_for_frame(face_event_source_frame(event))
                 left = start_x
@@ -5163,12 +5240,15 @@ class TimelineView(QGraphicsView):
                      self.media.show_disabled_search_results))),
                 key=lambda event: event.frame)
             colors = self._face_colors(search_events)
-            frames = [event.frame for event in search_events]
+            thumbnail_events = self._visible_thumbnail_items(
+                search_events, lambda event: event.frame,
+                self._max_thumbnail_segments)
+            frames = [event.frame for event in thumbnail_events]
             thumbnail_ends = {
                 event.frame: (
                     event.end_frame if getattr(event, "end_frame", None) and
                     event.end_frame > event.frame else event.frame + 1)
-                for event in search_events
+                for event in thumbnail_events
             }
             thumbnails = self._clip_thumbnails(
                 frames, thumbnail_ends)
@@ -5377,8 +5457,10 @@ class TimelineView(QGraphicsView):
         visible_start = 0.0
         visible_end = duration
         if self.content_width > max(1, self.viewport().width()) * 2:
-            visible_rect = self.mapToScene(
-                self.viewport().rect()).boundingRect()
+            visible_rect = (
+                self._zoom_target_visible_rect
+                if self._zoom_target_visible_rect is not None else
+                self._viewport_scene_rect())
             overscan = max(100.0, visible_rect.width() * 0.5)
             visible_start = max(
                 0.0, (visible_rect.left() - overscan) /
@@ -6999,6 +7081,13 @@ class ScenespyApp(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._schedule_media_info_position()
+        if hasattr(self, "target_comparison_restore"):
+            self.target_comparison_restore.sync_to_parent()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if hasattr(self, "target_comparison_restore"):
+            self.target_comparison_restore.sync_to_parent()
 
     def _analysis_fields(self):
         self.mode = FramedComboBox()
@@ -8413,9 +8502,9 @@ class ScenespyApp(QMainWindow):
         """Replace the preview's minimize corner with its circular handle."""
         button = self.target_comparison_restore
         overlay = self.target_comparison
-        button.move(
+        button.move_in_parent(QPoint(
             overlay.x() + overlay.width() - button.width(),
-            overlay.y())
+            overlay.y()))
         button.clamp_to_parent()
 
     def _minimize_target_comparison(self):
@@ -8430,11 +8519,13 @@ class ScenespyApp(QMainWindow):
         self._target_comparison_minimized = False
         # The circle represents the former top-right corner of the preview.
         # If it was dragged, restore the complete window at that new anchor.
+        restore_position = \
+            self.target_comparison_restore.position_in_parent()
         self.target_comparison.move(
-            self.target_comparison_restore.x() +
+            restore_position.x() +
             self.target_comparison_restore.width() -
             self.target_comparison.width(),
-            self.target_comparison_restore.y())
+            restore_position.y())
         self.target_comparison.clamp_to_parent()
         self.target_comparison_restore.hide()
         self._update_target_comparison()
